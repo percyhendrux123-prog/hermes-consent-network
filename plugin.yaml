@@ -1,5 +1,5 @@
 name: hermes-consent-network
-version: 0.1.1
+version: 0.1.2
 manifest_version: 2
 api_version: 1
 description: Consent rules for agent-to-agent asks over A2A. Each peer gets a YAML allow-list; anything outside it becomes one question to the named owner through hermes send, a no is remembered, money/prices/third-party sends/deletions are always refused, and every inbound and outbound ask writes a hash-chained receipt readable with `hermes consent receipts`. Denied and waiting asks reach the model with the request text withheld. No network calls of its own.
@@ -53,6 +53,10 @@ config_schema:
   identity_key_url:
     type: string
     description: Optional informational URL of the signing key directory. Compare never fetches this URL.
+  block_a2a_history:
+    type: bool
+    default: true
+    description: Block the a2a_history tool. Hermes saves every inbound A2A message before this plugin sees it, so the transcript holds asks that were denied or are still waiting.
   store_summary:
     type: bool
     default: true

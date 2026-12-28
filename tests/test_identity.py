@@ -147,6 +147,16 @@ class IdentityConsent(unittest.TestCase):
         out = self.p.pre_gateway_dispatch(event=event(text, "", ident))["text"]
         self.assertIn("signature_rejected:expired", out)
 
+    def test_hostile_agent_url_is_refused_without_raising(self):
+        for bad in ("https://carol-agent.example:99999/x", "https://carol-agent.example:abc/x", "https://[bad/x"):
+            h = idm.sign_request(self.carol, "POST", "https://%s/a2a" % ALICE_DOOR, {}, b"hi", bad, now=self.clock.t)
+            self.assertTrue(self.verifier.verify("POST", "/a2a", h, b"hi").rejected, bad)
+
+    def test_crash_inside_the_check_is_a_refusal(self):
+        self.verifier.nonces = None
+        ident, _ = self.signed_identity(self.carol, "carol-agent.example", b"hi")
+        self.assertTrue(ident.rejected)
+
     def test_a2a_token_peers_work_as_before_and_say_so_on_the_receipt(self):
         (self.dir / "peers" / "bob-agent.yaml").write_text("peer: bob-agent\nowner: alice\nallow: [status_question]\n")
         out, _ = self.ask("status_question", "SQ05AAAA", "Is the site up?", peer="bob-agent")

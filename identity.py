@@ -549,6 +549,7 @@ def safe_https_url(url: str) -> Optional[str]:
     """Reason string if the URL is not one a door should fetch (SSRF guard), else None."""
     try:
         u = urllib.parse.urlsplit(url)
+        port = u.port  # raises on a port that is not a number or is out of range
     except ValueError:
         return "bad_url"
     if u.scheme != "https":
@@ -565,7 +566,7 @@ def safe_https_url(url: str) -> Optional[str]:
         pass
     if host == "localhost" or host.endswith((".localhost", ".local", ".internal", ".lan", ".home.arpa")):
         return "local_host"
-    if u.port not in (None, 443):
+    if port not in (None, 443):
         return "non_default_port"
     if u.fragment:
         return "fragment_in_url"
@@ -701,6 +702,8 @@ class Verifier:
             return self._verify(method, path_and_query, h, body or b"")
         except SFError as e:
             return rejected("malformed_signature_headers: %s" % e)
+        except Exception:  # noqa: BLE001 - a request that breaks the check has not passed it
+            return rejected("signature_check_failed")
 
     def _verify(self, method: str, path_and_query: str, h: Dict[str, str], body: bytes) -> Identity:
         now = int(self.clock())
@@ -819,10 +822,11 @@ def normalize_agent_url(url: str) -> str:
     """Identifier form: scheme and host lowercased, default port and query dropped (draft 5.5)."""
     try:
         u = urllib.parse.urlsplit(str(url).strip())
+        port = u.port
     except ValueError:
         return str(url)
     host = (u.hostname or "").lower()
-    netloc = host if u.port in (None, 443) else "%s:%s" % (host, u.port)
+    netloc = host if port in (None, 443) else "%s:%s" % (host, port)
     return urllib.parse.urlunsplit((u.scheme.lower(), netloc, u.path or "/", "", ""))
 
 
