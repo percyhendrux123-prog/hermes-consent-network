@@ -10,20 +10,24 @@ through ``hermes send``; the owner answers ``consent yes CODE`` / ``consent no C
 Outbound (``pre_tool_call`` / ``post_tool_call`` on a2a_call, a2a_orchestrate, message_agent):
 asks must declare their type, hard-denied types are never sent, and both legs are receipted.
 
+Inside a tool result (``transform_tool_result``, opt-in per tool): see ``inbox.py``.
+
 Every step writes a hash-chained receipt. Fails open for everything except the consent decision
 itself: if the policy cannot be read, the ask is denied, not allowed.
 """
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from . import core
+from . import core, inbox
 
 try:  # agent identity needs `cryptography` (Ed25519); without it the plugin runs exactly as before
     from . import identity as idm
@@ -37,6 +41,7 @@ OUTBOUND_TOOLS = frozenset({"a2a_call", "a2a_orchestrate", "message_agent"})
 _PRIVACY_PREFIX = re.compile(r"^\s*\[A2A inbound[^\]]*\]\s*", re.S)
 _STATE_RE = re.compile(r"^\[[^\]\r\n]*\u00b7[ \t]*([a-z-]+)\]\r?\n")
 PENDING_CALL_MAX = 200
+TOOL_RESULT_LIMIT = 12.0  # seconds; must stay under Hermes's plugins.hook_callback_timeout (30 by default)
 
 
 def _text(value: Any) -> str:
@@ -72,6 +77,9 @@ class ConsentNetwork:
         self._notify = notifier
         self._clock = clock
         self._calls: Dict[str, Dict[str, Any]] = {}  # outbound tool_call_id -> ask
+        self.code_salt: Callable[[], str] = lambda: ""  # the door makes codes unguessable
+        self.how_to_answer: Callable[[str], str] = \
+            lambda code: 'Reply "consent yes %s" or "consent no %s".' % (code, code)
 
     # -- config -----------------------------------------------------------------------------
     def _cfg(self, key: str, default: Any) -> Any:
@@ -220,7 +228,11 @@ class ConsentNetwork:
             return domain, pol, "domain_verified", fields
         return a2a_peer or "unknown", None, "unsigned", fields
 
-    def inbound(self, peer: str, text: str, identity: Any = None) -> Dict[str, Any]:
+    def inbound(self, peer: str, text: str, identity: Any = None,
+                notify: Optional[Callable[[str, str], Any]] = None, outside: bool = False,
+                claims: Optional[list] = None) -> Dict[str, Any]:
+        """Decide one ask. ``outside``: it came from another network through a tool or the door.
+        ``claims`` collects what this decision used up, so it can be given back if the answer is never shown."""
         now = self._clock()
         too_long = len(text or "") > core.MAX_MESSAGE
         body_full = "" if too_long else _PRIVACY_PREFIX.sub("", text or "", count=1)
@@ -237,9 +249,17 @@ class ConsentNetwork:
         base = dict(direction="in", ask_id=ask_id, peer=peer, owner=owner, ask_type=ask_type, summary=summary,
                     text_sha256=text_sha, identity=level, **id_fields)
 
+        def withheld(state: str, why: str) -> str:
+            if not outside:
+                return self._withheld(ask_id, peer, ask_type, state, why)
+            # The name, id and type are the sender's words. Show the model only ones the owner's policy knows.
+            known = policy is not None and ask_type in (policy.allow | policy.ask_owner | policy.deny | core.HARD_DENY)
+            return self._withheld(ask_id if policy and re.match(r"^[A-Z0-9]{4,12}$", ask_id) else core.sha256_text(ask_id)[:8].upper(),
+                                  peer if policy else "unlisted", ask_type if known else "other", state, why)
+
         def deny(reason: str, decided_by: str, event: str = "ask") -> Dict[str, Any]:
             self._receipt(event=event, decision="deny", reason=reason, decided_by=decided_by, **base)
-            return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "denied", reason)}
+            return {"action": "rewrite", "text": withheld("denied", reason)}
 
         def allow(reason: str, decided_by: str) -> Dict[str, Any]:
             self._receipt(event="ask", decision="allow", reason=reason, decided_by=decided_by, **base)
@@ -284,7 +304,7 @@ class ConsentNetwork:
 
         def duplicate() -> Dict[str, Any]:
             self._receipt(event="ask", decision="duplicate", reason="previously_allowed", decided_by="policy", **base)
-            return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "duplicate", "")}
+            return {"action": "rewrite", "text": withheld("duplicate", ""), **({"duplicate": True} if outside else {})}
 
         prior = pend.get(pkey)
         if prior is not None and not pend.replay_expired(prior, now):
@@ -302,9 +322,11 @@ class ConsentNetwork:
             deadline = float(prior.get("created", 0)) + self._ttl()
             unexpired = now < deadline
             if status == "approved" and unexpired:
-                if not pend.replace(pkey, prior, dict(prior, status="used", used_at=now),
-                                    guard=lambda: self._clock() < deadline):
+                used = dict(prior, status="used", used_at=now)
+                if not pend.replace(pkey, prior, used, guard=lambda: self._clock() < deadline):
                     return deny("ask_state_changed", "policy")
+                if claims is not None:
+                    claims.append((pkey, used, prior))
                 return allow("owner_approved", owner_of)
             if status == "declined":
                 return deny("owner_declined", owner_of)
@@ -312,7 +334,7 @@ class ConsentNetwork:
                 return deny("approval_already_used", "policy")
             if status == "pending" and unexpired:
                 self._receipt(event="ask", decision="ask_owner", reason="still_waiting", decided_by="policy", **base)
-                return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "waiting", "")}
+                return {"action": "rewrite", "text": withheld("waiting", "")}
             # An expired wait or unused approval is evaluated again against current policy.
 
         decision, reason = policy.decide(ask_type)
@@ -332,6 +354,8 @@ class ConsentNetwork:
                     if current.get("status") == "allowed":
                         return duplicate()
                 return deny("ask_state_changed", "policy")
+            if claims is not None:
+                claims.append((pkey, claim, prior))
             return allow(reason, "policy")
 
         hit = self.declines().match(peer=peer, ask_type=ask_type, body=body, threshold=self._threshold(),
@@ -345,7 +369,7 @@ class ConsentNetwork:
         prior_codes = list(prior.get("previous_codes", [])) if prior else []
         if prior and prior.get("code"):
             prior_codes.append(prior["code"])
-        generation = repr(now)
+        generation = repr(now) + self.code_salt()
         code = core.owner_code(ask_id, peer, generation=generation)
         while code in prior_codes:
             generation += "+"
@@ -356,17 +380,19 @@ class ConsentNetwork:
         if not pend.replace(pkey, prior, record, replay_window=replay_window):
             return deny("ask_state_changed", "policy")
         target = policy.notify_to or str(self._cfg("owner_notify_to", "") or "")
-        question = ("%s's agent asks (%s): %s\nReply \"consent yes %s\" or \"consent no %s\"."
-                    % (peer, ask_type, core.one_line(body, 200), code, code))
+        shown = core.one_line(body, 200)
+        cut = " (cut: %d characters in all; you are answering for the whole message)" % len(body) if shown.endswith("\u2026") else ""
+        question = "%s's agent asks (%s): %s%s\n%s" % (peer, ask_type, shown, cut, self.how_to_answer(code))
         notified = False
         try:
-            notified = bool(self._notify(target, question))
+            sent = (notify or self._notify)(target, question)
+            notified = sent if sent == "queued" else bool(sent)
         except Exception as exc:
             log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
         pend.set(pkey, notified=notified, notify_to=target)
         self._receipt(event="ask", decision="ask_owner", reason=reason, decided_by="policy",
                       detail={"owner_notified": notified, "code": code}, **base)
-        return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "waiting", "")}
+        return {"action": "rewrite", "text": withheld("waiting", "")}
 
     def answer(self, code: str, yes: bool, via: str = "cli") -> str:
         """The owner's answer to one waiting ask. A no is remembered."""
@@ -488,6 +514,97 @@ class ConsentNetwork:
         except Exception as exc:
             log.warning("hermes-consent-network post_tool_call: %s: %s", type(exc).__name__, exc)
 
+    # -- asks inside a tool result ------------------------------------------------------------
+    def _notify_soon(self, target: str, text: str) -> str:
+        """Ask the owner without waiting. Hermes abandons a slow hook and keeps the ORIGINAL result, so a
+        slow send here would hand the model the text this hook exists to withhold."""
+        threading.Thread(target=self._notify_quietly, args=(target, text), daemon=True,
+                         name="consent-network-notify").start()
+        return "queued"  # the receipt must not say "notified" before it is true
+
+    def _notify_quietly(self, target: str, text: str) -> None:
+        try:
+            if not self._notify(target, text):
+                log.warning("hermes-consent-network: owner question not sent; see /consent pending")
+        except Exception as exc:
+            log.warning("hermes-consent-network: owner question not sent (%s); see /consent pending", type(exc).__name__)
+
+    def knows(self) -> Callable[[str], bool]:
+        """Does this peer have a policy? The folder is listed once, however many strangers write."""
+        peers = self.peers_dir()
+        try:
+            names = set(os.listdir(peers))
+        except OSError:
+            names = set()
+        seen: Dict[str, bool] = {}
+
+        def known(peer: str) -> bool:
+            if peer + ".yaml" not in names and peer + ".yml" not in names:
+                return False
+            if peer not in seen:
+                seen[peer] = core.load_policy(peers, peer) is not None
+            return seen[peer]
+        return known
+
+    def unreadable_message(self) -> None:
+        self._receipt(event="ask", direction="in", ask_id="-", peer="unknown", ask_type="unspecified", decision="deny",
+                      reason="message_unreadable", decided_by="policy")
+
+    def give_back(self, claims: list) -> None:
+        for key, after, before in reversed(claims):
+            try:
+                if self.pending().undo(key, after, before):
+                    self._receipt(event="ask", direction="in", ask_id=after.get("ask_id", "-"), peer=after.get("peer", "unknown"),
+                                  ask_type=after.get("ask_type", "unspecified"), decision="deny",
+                                  reason="not_shown_check_too_slow", decided_by="policy")
+            except Exception as exc:
+                log.warning("hermes-consent-network: could not give back an ask: %s", type(exc).__name__)
+
+    def transform_tool_result(self, tool_name: Any = None, args: Any = None, result: Any = None,
+                              **_: Any) -> Optional[str]:
+        """Opt-in (``tool_inboxes``). Never raises: an error here would let the original result through."""
+        rule = None
+        try:
+            rule = inbox.matching_rule(self._cfg("tool_inboxes", []), tool_name, args)
+            if rule is None:
+                return None
+            box: Dict[str, Any] = {}
+            claims: list = []
+            turn = threading.Lock()
+
+            def work() -> None:
+                out, error = None, None
+                try:
+                    out = inbox.screen(rule, tool_name, result, lambda peer, text: self.inbound(
+                        peer, text, notify=self._notify_soon, outside=True, claims=claims),
+                        self.knows(), self.unreadable_message)
+                except Exception as exc:
+                    error = exc
+                with turn:
+                    late = "late" in box
+                    if not late:
+                        box.update({"out": out} if error is None else {"error": error})
+                if late or error is not None:
+                    self.give_back(claims)  # the model never saw these, so they are not used up
+
+            # In a thread with a limit: past Hermes's own limit the ORIGINAL result would reach the model.
+            worker = threading.Thread(target=work, daemon=True, name="consent-network-screen")
+            worker.start()
+            worker.join(TOOL_RESULT_LIMIT)
+            with turn:
+                if "out" in box:
+                    return box["out"]
+                box.setdefault("late", True)
+            raise box.get("error") or inbox.Unreadable("the consent check took too long")
+        except inbox.Unreadable as exc:
+            why = str(exc)
+        except Exception as exc:
+            log.warning("hermes-consent-network transform_tool_result: %s: %s", type(exc).__name__, exc)
+            why = "consent check failed"
+        self._receipt(event="tool_result", direction="in", ask_id="-", peer="unknown", ask_type="unspecified",
+                      decision="deny", reason="tool_result_unreadable", decided_by="policy", detail={"tool": str(tool_name)})
+        return inbox.WITHHELD % why
+
     # -- /consent ---------------------------------------------------------------------------
     def command(self, raw_args: str = "") -> str:
         from . import cli
@@ -512,6 +629,7 @@ def register(ctx) -> None:
     ctx.register_hook("post_llm_call", plugin.post_llm_call)
     ctx.register_hook("pre_tool_call", plugin.pre_tool_call)
     ctx.register_hook("post_tool_call", plugin.post_tool_call)
+    ctx.register_hook("transform_tool_result", plugin.transform_tool_result)
     ctx.register_command("consent", plugin.command,
                          description="Agent-to-agent consent: pending asks, approve/deny, receipts",
                          args_hint="pending | approve <code> | deny <code> | receipts | verify | declines")

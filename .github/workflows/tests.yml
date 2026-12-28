@@ -1,0 +1,35 @@
+name: tests
+on:
+  push: {branches: [main]}
+  pull_request:
+permissions: {contents: read}
+jobs:
+  unit:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.11", "3.13"]
+        extras: ["", "cryptography pyyaml"]
+        include:  # one Mac job: GitHub's Mac machines queue for a long time
+          - {os: macos-latest, python: "3.13", extras: "cryptography pyyaml"}
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@v5
+        with: {python-version: "${{ matrix.python }}"}
+      - if: matrix.extras != ''
+        run: python -m pip install ${{ matrix.extras }}
+      - run: python -W error::ResourceWarning -m unittest discover -s . -p 'test_*.py' -t .
+  two-users:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: {persist-credentials: false}
+      - run: |
+          docker run --rm -v "$PWD:/src:ro" python:3.12-slim sh /src/demo/door_two_users.sh | tee out.txt
+          test "$(grep -c withheld out.txt)" -eq 8
+          test "$(grep -c LEAKED out.txt)" -eq 1
+          grep -q "policy file is unchanged" out.txt && grep -q "socket is still" out.txt
+          grep -q "now the agent can read that one ask" out.txt

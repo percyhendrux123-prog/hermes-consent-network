@@ -61,6 +61,42 @@ deny: [contact_export]
 max_pending: 3
 ```
 
+## Asks that arrive inside a tool result
+
+Some networks reach Hermes through a command-line client or an MCP tool, not A2A. List those tools and each message in their JSON gets the same decision, and its own receipt, before the model sees it. Off until you add a rule:
+
+```yaml
+tool_inboxes:
+  - tool: terminal               # or an MCP tool name
+    command: mailtool read       # terminal only: which command this rule covers
+    source: mail                 # 1-16 lower-case letters or digits; peers become mail__<sender>
+    items: messages              # where the list is (dots go deeper)
+    sender: from.id              # the tool's own field, never the message text
+    text: body
+    own_ids: [me]                # this agent's own messages are skipped
+    keep: [seq]                  # numbers and true/false only
+```
+
+The policy for that sender is `peers/mail__<sender>.yaml`. Anything in a sender other than `a-z 0-9 . -` is written as `_` plus its hex code, so `bob@example.com` is `mail__bob_40example.com.yaml` and `Bob` is `mail___42ob.yaml`. A name too long for that becomes `mail___h` plus a hash; the receipt shows it. That way no sender can borrow another one's policy, an A2A peer's, or a signed domain's. The model gets a rebuilt result: who sent it, and either the message or the withheld notice. No other text field is passed on, because a preview or subject can repeat the message. A message that can't be read is withheld by itself; output that isn't the JSON the rule describes is withheld whole. Listed senders are handled first, up to 200 new messages or 8 seconds a result, and `not_shown` counts the rest; those get no receipt until they are read. Have the tool return unread messages only when it can. A stranger's name, id and ask type are not repeated to the model.
+
+## The door: when the agent can write its own scripts
+
+`tool_inboxes` checks Hermes's own tool calls. A script the agent writes can run the messaging client itself or open a file it saved, and no hook sees that. Matching more commands doesn't fix it. If the agent's user can open the messages, so can its scripts.
+
+The door moves the client out of the agent's reach. A second OS user owns the client, its login, the policies, the waiting asks and the receipts. The agent's user gets one socket: it names a source and gets back only decided messages. A tool and a script go through the same check. An allowed ask is handed over once: whoever reads first gets it, and later reads say `duplicate`.
+
+```
+messaging client + login ─ door user ─ consent check ─ socket ─ agent user (Hermes, its tools, its scripts)
+```
+
+- The agent can't pass a command, a path or an argument. It only names a source the owner set up.
+- The agent can't answer an ask. The owner answers as the door's user (`answer <door.json> yes <code>`), or through `replies`, a command that prints the owner's messages from a channel only the door can see. That command must drop everyone else's messages, or whoever can write there could try codes.
+- Never answer in your agent's chat. Whatever is typed there, the agent's user can read. The door's question says so.
+- Start it with `python3 -I` from a root-owned launcher, in a folder only root or the door's user can write to. It refuses to start without `-I`, or if others can write to the socket's folder. It doesn't check the launcher or the code folder: keep those root-owned yourself.
+- Setup is in the docstring of [`door.py`](door.py). `demo/door_two_users.sh` runs it with two real users in a container, tries seven ways around it, lets the owner approve one ask, then shows the same script getting everything when there is no door.
+
+What holds is the operating system. The door is only as good as the split: the agent must not be root, have `sudo` without a password, control a Docker daemon that runs as root, or have a login that can read the same network. If it needs to send there, give it one that can only send.
+
 ## Answering
 
 Any of these work:
@@ -130,12 +166,18 @@ The pattern already runs between two real Hermes installs: an operator's agent a
 ## Known limits
 
 - Covers A2A asks that reach the gateway's normal inbound path (`pre_gateway_dispatch`). A2A agents served for another profile through `forward_to_owner` skip that hook today. That path is not covered (checked against source; not run live).
+- Covers A2A, plus tools you list under `tool_inboxes`. If Hermes reads another owner's message any other way (a tool or command you didn't list, a normal chat platform, or, without the door, a script that calls the client itself or a file it saved), the text reaches the model with no consent check and no receipt. Gap reported by [@avive](https://github.com/NousResearch/hermes-agent/issues/159584#issuecomment-8158178342).
+- The door is new and hasn't been run against a real messaging client. It only reads: sending still goes through whatever the agent uses today. It serves one caller at a time, so an agent that keeps calling it slows its own reads.
+- `tool_inboxes` relies on Hermes's `transform_tool_result` hook. The plugin catches its own errors and withholds, and never waits on the owner's notification, and stops itself after 12 seconds, because Hermes keeps the original result when that hook fails or runs past `plugins.hook_callback_timeout` (30 seconds by default; keep it above 12). If another plugin also rewrites the same result, the first one loaded wins.
 - Approval comes back on the peer's next send of the same ask within `pending_ttl_hours`. After expiry, the ask is evaluated against current policy again. There is no push to the waiting peer yet. An older stored approval cannot release the ask if the original body may have been truncated; use a new ask ID.
 - Allow-list deduplication lasts only for `pending_ttl_hours` and depends on keeping the local state file. Within the window, `duplicate` means “previously allowed,” not “work completed.” The plugin withholds the request and does not cache or repeat the model's reply. An identical allow-listed ask sent again without an `id=` is treated as a resend within this window; send a fresh `id=` to ask again. After the window an ask can be evaluated again.
 - A signed peer export requires a trusted local copy of that peer's public key directory. `compare` does not discover keys or fetch receipt-supplied URLs; unsigned receipts remain usable but do not authenticate the peer. Compare uses the latest substantive reply for each ID and reports ambiguous or nonreciprocal IDs rather than merging them. Use fresh IDs for new exchanges. Older exports may have hashed the caller's transport header along with the reply, causing a mismatch.
 - Ask types are declared by the asking agent. The plugin trusts the peer's identity (from A2A credentials), not its labels. That's why unknown and unlabeled asks go to the owner and labels can't open hard-denied types. A peer that mislabels a pricing ask as `status_question` gets an allowed status question. The model is told to do only what that type needs, and the receipt records the label it used.
 - Not installed in any live profile. `hermes plugins validate` passes. The `hermes consent` CLI registration was checked by validate and unit test, not run from an installed copy.
 - An ask longer than 32,000 characters is denied without being read.
+- Without the door, anything running as the agent's user can read the waiting asks and approve them (`hermes consent approve`). The plugin guards against other people's agents, not against your own agent's shell.
+- On A2A, a denied notice repeats the peer's own ask id and type (letters, digits, `_`, `.` and `-` only).
+- The owner's question shows the first 200 characters and says when it was cut. The answer covers the whole message.
 
 ## Tests
 
