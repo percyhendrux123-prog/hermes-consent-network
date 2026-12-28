@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -710,6 +711,36 @@ class TestSignedReceipts(Base):
         with redirect_stdout(output):
             self.assertEqual(cli.handle(self.p, args), 0)
         self.assertIn("Both sides agree on all 1 shared ask(s).", output.getvalue())
+
+class TestHostileText(Base):
+    """Text a peer controls must never make the check slow. Each of these took seconds to minutes before."""
+
+    def quick(self, fn):
+        start = time.monotonic()
+        out = fn()
+        self.assertLess(time.monotonic() - start, 0.5)
+        return out
+
+    def test_crafted_header_is_parsed_quickly(self):
+        gap = " " * 3000
+        for text in ("consent-ask" + gap + "x" + gap + "z", "consent-ask" + gap, "consent-ask: x" + gap + "id=" + gap):
+            self.assertEqual(self.quick(lambda: core.parse_ask(text))[0], "unspecified")
+
+    def test_crafted_answer_is_parsed_quickly(self):
+        self.assertIsNone(self.quick(lambda: core.ANSWER_RE.match("consent yes ABCDEF" + " " * 20000 + "x")))
+
+    def test_headers_still_parse_the_same(self):
+        for line in ("consent-ask: site_edit id=AB12CD34", "[consent-ask: site_edit id=AB12CD34]", "  consent-ask : site_edit  id=AB12CD34  ",
+                     "CONSENT-ASK site_edit id=AB12CD34 ]"):
+            self.assertEqual(core.parse_ask(line + "\nBody"), ("site_edit", "AB12CD34", "Body"))
+        for line in ("consent yes K7Q2XM", " consent no k7q2xm . ", "consent approve K7Q2XM!"):
+            self.assertIsNotNone(core.ANSWER_RE.match(line))
+
+    def test_a_message_that_is_too_long_is_denied_unread(self):
+        out = self.quick(lambda: self.ask("status_question", "LONG0001", "word " * 20000))
+        self.assertIn("denied", out["text"])
+        self.assertNotIn("word word", out["text"])
+        self.assertEqual(self.receipts()[-1]["reason"], "message_too_long")
 
 
 class TestRegister(unittest.TestCase):

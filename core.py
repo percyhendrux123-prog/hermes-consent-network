@@ -33,13 +33,15 @@ ALLOW, DENY, ASK_OWNER = "allow", "deny", "ask_owner"
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 _TYPE_OK = re.compile(r"^[a-z0-9][a-z0-9_]{0,47}$")
 # "consent-ask: site_edit id=AB12CD34" on its own line, optional surrounding brackets.
-ASK_RE = re.compile(r"^[ \t]*\[?consent-ask[ \t]*:?[ \t]*(?P<type>[A-Za-z0-9_.-]+)"
-                    r"(?:[ \t]+id=(?P<id>[A-Za-z0-9_-]{4,64}))?[ \t]*\]?[ \t]*$", re.M | re.I)
+# No two runs of blanks may touch in these patterns: peers write this text, and touching runs take cubic time.
+ASK_RE = re.compile(r"^[ \t]*\[?consent-ask(?:[ \t]*:)?[ \t]*(?P<type>[A-Za-z0-9_.-]+)"
+                    r"(?:[ \t]+id=(?P<id>[A-Za-z0-9_-]{4,64}))?(?:[ \t]*\])?[ \t]*$", re.M | re.I)
+MAX_MESSAGE = 32_000  # characters; a longer ask is denied without being parsed
 # The line a receiving agent is told to start its reply with.
 REPLY_RE = re.compile(r"consent:[ \t]*(?P<id>[A-Za-z0-9_-]{4,64})[ \t]+(?P<decision>allowed|denied|waiting|duplicate)\b",
                       re.I)
 # Owner answer through any chat surface: "consent yes K7Q2XM" / "consent no K7Q2XM".
-ANSWER_RE = re.compile(r"^\s*consent\s+(?P<answer>yes|no|approve|deny)\s+(?P<code>[A-Za-z0-9]{6})\s*[.!]?\s*$",
+ANSWER_RE = re.compile(r"^\s*consent\s+(?P<answer>yes|no|approve|deny)\s+(?P<code>[A-Za-z0-9]{6})(?:\s*[.!])?\s*$",
                        re.I)
 # Marker the plugin puts in front of every inbound ask it lets the model see.
 BANNER_RE = re.compile(r"\[consent-network ask=(?P<id>[A-Za-z0-9_-]{4,64}) peer=(?P<peer>\S+) type=(?P<type>[a-z0-9_]+)")

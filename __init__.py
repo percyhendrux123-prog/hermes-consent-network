@@ -227,7 +227,8 @@ class ConsentNetwork:
     def inbound(self, peer: str, text: str, identity: Any = None,
                 notify: Optional[Callable[[str, str], bool]] = None) -> Dict[str, Any]:
         now = self._clock()
-        body_full = _PRIVACY_PREFIX.sub("", text or "", count=1)
+        too_long = len(text or "") > core.MAX_MESSAGE
+        body_full = "" if too_long else _PRIVACY_PREFIX.sub("", text or "", count=1)
         ask_type, ask_id, body = core.parse_ask(body_full)
         a2a_peer = core.safe_name(peer) or "unknown"
         peer, policy, level, id_fields = self._resolve_peer(a2a_peer, identity)
@@ -250,6 +251,8 @@ class ConsentNetwork:
             how = "allow-list" if decided_by == "policy" else "approved by %s" % decided_by
             return {"action": "rewrite", "text": self._banner(ask_id, peer, ask_type, owner, how) + body}
 
+        if too_long:
+            return deny("message_too_long", "policy")
         if idm is not None and isinstance(identity, idm.Identity) and identity.rejected:
             # A signature was presented and failed (forged, replayed, expired, wrong domain): refuse outright.
             return deny("signature_rejected:%s" % identity.reason.split(":")[0], "identity")
