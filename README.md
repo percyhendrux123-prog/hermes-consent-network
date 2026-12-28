@@ -79,6 +79,22 @@ tool_inboxes:
 
 The policy for that sender is `peers/mail.<sender>.yaml`. The model gets a rebuilt result: who sent it, and either the message or the withheld notice. No other text field is passed on, because a preview or subject can repeat the message. Output that isn't the JSON the rule describes is withheld whole.
 
+## The door: when the agent can write its own scripts
+
+`tool_inboxes` checks Hermes's own tool calls. A script the agent writes can run the messaging client itself or open a file it saved, and no hook sees that. Matching more commands doesn't fix it. If the agent's user can open the messages, so can its scripts.
+
+The door moves the client out of the agent's reach. A second OS user owns the client, its login, the policies, the waiting asks and the receipts. The agent's user gets one socket: it names a source and gets back only decided messages. A person, a tool and a script all get the same answer.
+
+```
+messaging client + login ─ door user ─ consent check ─ socket ─ agent user (Hermes, its tools, its scripts)
+```
+
+- The agent can't pass a command, a path or an argument. It only names a source the owner set up.
+- The owner's code is random and goes out through the door's own `notify` command. Five wrong codes lock answers for ten minutes.
+- Setup is in the docstring of [`door.py`](door.py). `demo/door_two_users.sh` runs it with two real users in a container, tries seven ways around it, then shows the same script getting everything when there is no door.
+
+What holds is the operating system. The door is only as good as the split: the agent must not be root, have `sudo` without a password, control a Docker daemon that runs as root, or have its own login to the same network.
+
 ## Answering
 
 Any of these work:
@@ -148,7 +164,8 @@ The pattern already runs between two real Hermes installs: an operator's agent a
 ## Known limits
 
 - Covers A2A asks that reach the gateway's normal inbound path (`pre_gateway_dispatch`). A2A agents served for another profile through `forward_to_owner` skip that hook today. That path is not covered (checked against source; not run live).
-- Covers A2A, plus tools you list under `tool_inboxes`. If Hermes reads another owner's message any other way (a tool or command you didn't list, a script that calls the tool itself, a saved output file, a normal chat platform), the text reaches the model with no consent check and no receipt. Gap reported by [@avive](https://github.com/NousResearch/hermes-agent/issues/159584#issuecomment-8158178342).
+- Covers A2A, plus tools you list under `tool_inboxes`. If Hermes reads another owner's message any other way (a tool or command you didn't list, a normal chat platform, or, without the door, a script that calls the client itself or a file it saved), the text reaches the model with no consent check and no receipt. Gap reported by [@avive](https://github.com/NousResearch/hermes-agent/issues/159584#issuecomment-8158178342).
+- The door is new and hasn't been run against a real messaging client. It only reads: sending still goes through whatever the agent uses today. Owner answers go in at the door (`{"answer": ...}`); `consent yes CODE` in chat doesn't reach it yet.
 - `tool_inboxes` relies on Hermes's `transform_tool_result` hook. The plugin catches its own errors and withholds, and never waits on the owner's notification, because Hermes keeps the original result when that hook fails or runs past `plugins.hook_callback_timeout`. If another plugin also rewrites the same result, the first one loaded wins.
 - Approval comes back on the peer's next send of the same ask within `pending_ttl_hours`. After expiry, the ask is evaluated against current policy again. There is no push to the waiting peer yet. An older stored approval cannot release the ask if the original body may have been truncated; use a new ask ID.
 - Allow-list deduplication lasts only for `pending_ttl_hours` and depends on keeping the local state file. Within the window, `duplicate` means “previously allowed,” not “work completed.” The plugin withholds the request and does not cache or repeat the model's reply. An identical allow-listed ask sent again without an `id=` is treated as a resend within this window; send a fresh `id=` to ask again. After the window an ask can be evaluated again.

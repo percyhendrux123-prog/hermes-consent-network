@@ -75,6 +75,7 @@ class ConsentNetwork:
         self._notify = notifier
         self._clock = clock
         self._calls: Dict[str, Dict[str, Any]] = {}  # outbound tool_call_id -> ask
+        self.code_salt: Callable[[], str] = lambda: ""  # the door makes codes unguessable
 
     # -- config -----------------------------------------------------------------------------
     def _cfg(self, key: str, default: Any) -> Any:
@@ -346,7 +347,7 @@ class ConsentNetwork:
         prior_codes = list(prior.get("previous_codes", [])) if prior else []
         if prior and prior.get("code"):
             prior_codes.append(prior["code"])
-        generation = repr(now)
+        generation = repr(now) + self.code_salt()
         code = core.owner_code(ask_id, peer, generation=generation)
         while code in prior_codes:
             generation += "+"
