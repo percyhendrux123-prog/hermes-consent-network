@@ -36,6 +36,7 @@ _TYPE_OK = re.compile(r"^[a-z0-9][a-z0-9_]{0,47}$")
 # No two runs of blanks may touch in these patterns: peers write this text, and touching runs take cubic time.
 ASK_RE = re.compile(r"^[ \t]*\[?consent-ask(?:[ \t]*:)?[ \t]*(?P<type>[A-Za-z0-9_.-]+)"
                     r"(?:[ \t]+id=(?P<id>[A-Za-z0-9_-]{4,64}))?(?:[ \t]*\])?[ \t]*$", re.M | re.I)
+LOCK_WAIT = 5.0  # seconds
 MAX_MESSAGE = 32_000  # characters; a longer ask is denied without being parsed
 # The line a receiving agent is told to start its reply with.
 REPLY_RE = re.compile(r"consent:[ \t]*(?P<id>[A-Za-z0-9_-]{4,64})[ \t]+(?P<decision>allowed|denied|waiting|duplicate)\b",
@@ -151,6 +152,21 @@ def derived_ask_id(peer: str, ask_type: str, body: str) -> str:
     return sha256_text("%s\0%s\0%s" % (peer, ask_type, normalize_text(body)))[:10].upper()
 
 
+def outside_peer(source: str, sender: str) -> str:
+    """One lower-case name for a sender on another network: "<source>__<sender>".
+
+    Two senders never share a name, on any file system, and none can equal a signed domain ("_" is not
+    allowed in one). Letters outside a-z, 0-9, "." and "-" are written as _xx (hex), so bob@example.com
+    is bob_40example.com and Bob is _42ob. A very long sender becomes a hash."""
+    if not re.match(r"^[a-z0-9]{1,16}$", source or ""):
+        return ""
+    quoted = "".join(c if c in "abcdefghijklmnopqrstuvwxyz0123456789.-" else "".join("_%02x" % b for b in c.encode("utf-8"))
+                     for c in sender)
+    if len(quoted) > 64 - len(source) - 2:
+        quoted = "_h" + sha256_text(sender)[:40]
+    return "%s__%s" % (source, quoted)
+
+
 # -- policy files ----------------------------------------------------------------------------
 def _scalar(raw: str) -> Any:
     raw = raw.strip()
@@ -256,6 +272,11 @@ def load_policy(peers_dir: Path, peer: str) -> Optional[Policy]:
         return None
     for suffix in (".yaml", ".yml"):
         path = Path(peers_dir) / (name + suffix)
+        try:
+            if path.name not in os.listdir(peers_dir):
+                continue  # a file system that ignores case would hand BOB the policy of bob
+        except OSError:
+            return None
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -289,8 +310,17 @@ class _FileLock:
         _ensure_dir(self.path.parent)
         self.fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
         os.fchmod(self.fd, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
+        # Never wait forever: Hermes gives up on a slow hook and shows the model the original text.
+        deadline = time.monotonic() + LOCK_WAIT
+        while True:
+            try:
+                fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return self
+            except BlockingIOError:
+                if time.monotonic() >= deadline:
+                    os.close(self.fd)
+                    raise TimeoutError("state is locked by another process") from None
+                time.sleep(0.01)
 
     def __exit__(self, *exc):
         try:

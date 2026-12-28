@@ -40,6 +40,7 @@ OUTBOUND_TOOLS = frozenset({"a2a_call", "a2a_orchestrate", "message_agent"})
 _PRIVACY_PREFIX = re.compile(r"^\s*\[A2A inbound[^\]]*\]\s*", re.S)
 _STATE_RE = re.compile(r"^\[[^\]\r\n]*\u00b7[ \t]*([a-z-]+)\]\r?\n")
 PENDING_CALL_MAX = 200
+TOOL_RESULT_LIMIT = 12.0  # seconds; must stay under Hermes's plugins.hook_callback_timeout (30 by default)
 
 
 def _text(value: Any) -> str:
@@ -76,6 +77,8 @@ class ConsentNetwork:
         self._clock = clock
         self._calls: Dict[str, Dict[str, Any]] = {}  # outbound tool_call_id -> ask
         self.code_salt: Callable[[], str] = lambda: ""  # the door makes codes unguessable
+        self.how_to_answer: Callable[[str], str] = \
+            lambda code: 'Reply "consent yes %s" or "consent no %s".' % (code, code)
 
     # -- config -----------------------------------------------------------------------------
     def _cfg(self, key: str, default: Any) -> Any:
@@ -225,7 +228,8 @@ class ConsentNetwork:
         return a2a_peer or "unknown", None, "unsigned", fields
 
     def inbound(self, peer: str, text: str, identity: Any = None,
-                notify: Optional[Callable[[str, str], bool]] = None) -> Dict[str, Any]:
+                notify: Optional[Callable[[str, str], Any]] = None, outside: bool = False) -> Dict[str, Any]:
+        """Decide one ask. ``outside``: it came from another network through a tool or the door."""
         now = self._clock()
         too_long = len(text or "") > core.MAX_MESSAGE
         body_full = "" if too_long else _PRIVACY_PREFIX.sub("", text or "", count=1)
@@ -242,9 +246,17 @@ class ConsentNetwork:
         base = dict(direction="in", ask_id=ask_id, peer=peer, owner=owner, ask_type=ask_type, summary=summary,
                     text_sha256=text_sha, identity=level, **id_fields)
 
+        def withheld(state: str, why: str) -> str:
+            if not outside:
+                return self._withheld(ask_id, peer, ask_type, state, why)
+            # The name, id and type are the sender's words. Show the model only ones the owner's policy knows.
+            known = policy is not None and ask_type in (policy.allow | policy.ask_owner | policy.deny | core.HARD_DENY)
+            return self._withheld(ask_id if re.match(r"^[A-Z0-9]{4,12}$", ask_id) else core.sha256_text(ask_id)[:8].upper(),
+                                  peer if policy else "unlisted", ask_type if known else "other", state, why)
+
         def deny(reason: str, decided_by: str, event: str = "ask") -> Dict[str, Any]:
             self._receipt(event=event, decision="deny", reason=reason, decided_by=decided_by, **base)
-            return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "denied", reason)}
+            return {"action": "rewrite", "text": withheld("denied", reason)}
 
         def allow(reason: str, decided_by: str) -> Dict[str, Any]:
             self._receipt(event="ask", decision="allow", reason=reason, decided_by=decided_by, **base)
@@ -289,7 +301,7 @@ class ConsentNetwork:
 
         def duplicate() -> Dict[str, Any]:
             self._receipt(event="ask", decision="duplicate", reason="previously_allowed", decided_by="policy", **base)
-            return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "duplicate", "")}
+            return {"action": "rewrite", "text": withheld("duplicate", "")}
 
         prior = pend.get(pkey)
         if prior is not None and not pend.replay_expired(prior, now):
@@ -317,7 +329,7 @@ class ConsentNetwork:
                 return deny("approval_already_used", "policy")
             if status == "pending" and unexpired:
                 self._receipt(event="ask", decision="ask_owner", reason="still_waiting", decided_by="policy", **base)
-                return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "waiting", "")}
+                return {"action": "rewrite", "text": withheld("waiting", "")}
             # An expired wait or unused approval is evaluated again against current policy.
 
         decision, reason = policy.decide(ask_type)
@@ -361,17 +373,19 @@ class ConsentNetwork:
         if not pend.replace(pkey, prior, record, replay_window=replay_window):
             return deny("ask_state_changed", "policy")
         target = policy.notify_to or str(self._cfg("owner_notify_to", "") or "")
-        question = ("%s's agent asks (%s): %s\nReply \"consent yes %s\" or \"consent no %s\"."
-                    % (peer, ask_type, core.one_line(body, 200), code, code))
+        shown = core.one_line(body, 200)
+        cut = " (cut: %d characters in all; you are answering for the whole message)" % len(body) if shown.endswith("\u2026") else ""
+        question = "%s's agent asks (%s): %s%s\n%s" % (peer, ask_type, shown, cut, self.how_to_answer(code))
         notified = False
         try:
-            notified = bool((notify or self._notify)(target, question))
+            sent = (notify or self._notify)(target, question)
+            notified = sent if sent == "queued" else bool(sent)
         except Exception as exc:
             log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
         pend.set(pkey, notified=notified, notify_to=target)
         self._receipt(event="ask", decision="ask_owner", reason=reason, decided_by="policy",
                       detail={"owner_notified": notified, "code": code}, **base)
-        return {"action": "rewrite", "text": self._withheld(ask_id, peer, ask_type, "waiting", "")}
+        return {"action": "rewrite", "text": withheld("waiting", "")}
 
     def answer(self, code: str, yes: bool, via: str = "cli") -> str:
         """The owner's answer to one waiting ask. A no is remembered."""
@@ -494,19 +508,22 @@ class ConsentNetwork:
             log.warning("hermes-consent-network post_tool_call: %s: %s", type(exc).__name__, exc)
 
     # -- asks inside a tool result ------------------------------------------------------------
-    def _notify_soon(self, target: str, text: str) -> bool:
+    def _notify_soon(self, target: str, text: str) -> str:
         """Ask the owner without waiting. Hermes abandons a slow hook and keeps the ORIGINAL result, so a
         slow send here would hand the model the text this hook exists to withhold."""
         threading.Thread(target=self._notify_quietly, args=(target, text), daemon=True,
                          name="consent-network-notify").start()
-        return True
+        return "queued"  # the receipt must not say "notified" before it is true
 
     def _notify_quietly(self, target: str, text: str) -> None:
         try:
             if not self._notify(target, text):
                 log.warning("hermes-consent-network: owner question not sent; see /consent pending")
         except Exception as exc:
-            log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
+            log.warning("hermes-consent-network: owner question not sent (%s); see /consent pending", type(exc).__name__)
+
+    def knows(self, peer: str) -> bool:
+        return core.load_policy(self.peers_dir(), peer) is not None
 
     def transform_tool_result(self, tool_name: Any = None, args: Any = None, result: Any = None,
                               **_: Any) -> Optional[str]:
@@ -516,8 +533,22 @@ class ConsentNetwork:
             rule = inbox.matching_rule(self._cfg("tool_inboxes", []), tool_name, args)
             if rule is None:
                 return None
-            return inbox.screen(rule, tool_name, result,
-                                lambda peer, text: self.inbound(peer, text, notify=self._notify_soon))
+            box: Dict[str, Any] = {}
+
+            def work() -> None:
+                try:
+                    box["out"] = inbox.screen(rule, tool_name, result, lambda peer, text: self.inbound(
+                        peer, text, notify=self._notify_soon, outside=True), self.knows)
+                except Exception as exc:
+                    box["error"] = exc
+
+            # In a thread with a limit: past Hermes's own limit the ORIGINAL result would reach the model.
+            worker = threading.Thread(target=work, daemon=True, name="consent-network-screen")
+            worker.start()
+            worker.join(TOOL_RESULT_LIMIT)
+            if "out" in box:
+                return box["out"]
+            raise box.get("error") or inbox.Unreadable("the consent check took too long")
         except inbox.Unreadable as exc:
             why = str(exc)
         except Exception as exc:

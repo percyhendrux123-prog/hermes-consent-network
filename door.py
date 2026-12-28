@@ -3,27 +3,31 @@
 A check inside Hermes only sees Hermes's own tool calls. A script the agent writes can call the messaging
 client itself, or read a file the client saved, and no hook sees that. The door removes what the script
 needs. The client, its login, the policies, the receipts and the waiting asks belong to the door's user.
-The agent's user gets one socket with two verbs:
+The agent's user gets one socket with one request, {"read": "<source>"}, and gets back decided messages.
+It can't pass a command, a path or an argument, and it can't answer an ask.
 
-  {"read": "<source>"}                       -> the decided messages, the same for a person, a tool or a script
-  {"answer": "<code>", "yes": true|false}    -> the owner's answer; the code is random and only the owner gets it
+The owner answers as the door's user, never through the agent:
 
-The agent can't pass arguments, a path or a command. It only names a source the owner configured.
+  sudo -u door consent-door answer /var/lib/consent/door.json yes K7Q2XM
 
-Run as the door's user:  python3 -m hermes_consent_network.door serve <door.json>
+or from a phone: `replies` is a command of the owner's that prints new "consent yes CODE" lines from a
+channel only the door can read (its own bot, not the agent's chat). The door runs it before each read.
 
   {"socket": "/run/consent/door.sock", "state_dir": "/var/lib/consent",
-   "notify": ["/usr/local/bin/tell-owner"],                    question on stdin
+   "notify": ["/usr/local/bin/tell-owner"],          question on stdin
+   "replies": ["/usr/local/bin/owner-replies"],      optional
    "sources": {"mail": {"fetch": ["/usr/local/bin/mailtool", "read", "--json"],
                         "items": "messages", "sender": "from.id", "text": "body", "own_ids": ["me"]}}}
 
-What makes it hold is the operating system, not this file: a separate user, a client and login the agent's
-user can't read, and no way for the agent to become root or the door's user.
+Start it from a small root-owned launcher with `python3 -I` (see demo/door_two_users.sh). Without -I, Python
+also loads code from the folder it is started in. What makes the door hold is the operating system: a
+separate user, a client and login the agent's user can't read, and no way for it to become root or that user.
 """
 from __future__ import annotations
 
 import json
 import os
+import pwd
 import secrets
 import socket
 import stat
@@ -31,84 +35,106 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Callable, Dict
+from typing import Any, Callable, Dict, List
 
-from . import ConsentNetwork, inbox
+from . import ConsentNetwork, core, inbox
 
 MAX_LINE = 4096
 MAX_FETCH = 4 * 1024 * 1024
-WRONG_CODES = 5       # wrong answers allowed per LOCKOUT seconds, over all callers
-LOCKOUT = 600.0
-CLEAN_ENV = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8"}
+TALK = 5.0  # seconds for one caller to send its whole request, and again to take the reply
 
 
-def _run(argv: Any, text: str = "", timeout: float = 20.0) -> str:
+def _run(argv: Any, text: str = "", timeout: float = 15.0) -> str:
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0].startswith("/"):
-        raise inbox.Unreadable("command must be a list that starts with an absolute path")
-    env = dict(CLEAN_ENV, HOME=str(Path.home()))
-    proc = subprocess.run(argv, input=text, text=True, capture_output=True, timeout=timeout, check=False, env=env)
+        raise inbox.Unreadable("a command must be a list that starts with an absolute path")
+    env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": pwd.getpwuid(os.geteuid()).pw_dir}
+    proc = subprocess.run(argv, input=text.encode("utf-8", "replace"), capture_output=True, timeout=timeout, check=False,
+                          env=env, cwd="/")
     if proc.returncode != 0 or len(proc.stdout) > MAX_FETCH:
-        raise inbox.Unreadable("the messaging client did not answer")
-    return proc.stdout
+        raise inbox.Unreadable("a command of the door failed")
+    return proc.stdout.decode("utf-8")
+
+
+def _recv_line(conn: socket.socket) -> bytes:
+    """One line within TALK seconds in all, however slowly it is sent."""
+    stop, line = time.monotonic() + TALK, b""
+    while b"\n" not in line:
+        left = stop - time.monotonic()
+        if left <= 0 or len(line) > MAX_LINE:
+            raise OSError("no complete request")
+        conn.settimeout(left)
+        part = conn.recv(1024)
+        if not part:
+            raise OSError("closed")
+        line += part
+    return line
 
 
 class Door:
     def __init__(self, config: Dict[str, Any], *, clock: Callable[[], float] = time.time):
         self.config = config
-        self._clock = clock
-        self._wrong: list = []
         settings = {"state_dir": config["state_dir"]}
         self.consent = ConsentNetwork(lambda k, d=None: settings.get(k, d), profile="door",
                                       notifier=self._tell_owner, clock=clock)
-        # Codes elsewhere are derived from the ask. Here the agent can reach `answer`, so they must be unguessable.
         self.consent.code_salt = lambda: secrets.token_hex(16)
+        self.consent.how_to_answer = lambda code: (
+            "Answer at the door only, never in your agent's chat: consent yes %s  or  consent no %s" % (code, code))
 
     def _tell_owner(self, _target: str, text: str) -> bool:
-        _run(self.config.get("notify"), text)
+        _run(self.config.get("notify"), text, timeout=10.0)
         return True
+
+    def take_replies(self) -> List[str]:
+        if not self.config.get("replies"):
+            return []
+        try:
+            lines = _run(self.config["replies"], timeout=10.0).splitlines()
+        except (inbox.Unreadable, OSError, ValueError, subprocess.SubprocessError):
+            return []  # no answers yet; every ask stays waiting
+        done = []
+        for line in lines[:100]:
+            m = core.ANSWER_RE.match(line[:200])
+            if m:
+                done.append(self.consent.answer(m.group("code"), m.group("answer").lower() in ("yes", "approve"), via="door"))
+        return done
 
     def read(self, source: Any) -> Dict[str, Any]:
         rule = self.config.get("sources", {}).get(source) if isinstance(source, str) else None
         if not isinstance(rule, dict):
             return {"error": "no such source"}
+        self.take_replies()
         try:
-            rule = dict(rule, source=source)
-            return json.loads(inbox.screen(rule, "door", _run(rule.get("fetch")), self.consent.inbound))
+            return json.loads(inbox.screen(dict(rule, source=source), "door", _run(rule.get("fetch")),
+                                           lambda peer, text: self.consent.inbound(peer, text, outside=True), self.consent.knows))
         except inbox.Unreadable as exc:
             return {"error": "withheld: %s" % exc}
-
-    def answer(self, code: Any, yes: Any) -> Dict[str, Any]:
-        now = self._clock()
-        self._wrong = [t for t in self._wrong if now - t < LOCKOUT]
-        if len(self._wrong) >= WRONG_CODES:
-            return {"error": "too many wrong codes; try again later"}
-        if not isinstance(code, str) or not isinstance(yes, bool) or self.consent.pending().by_code(code) is None:
-            self._wrong.append(now)
-            return {"error": "no waiting ask has that code"}
-        return {"answered": self.consent.answer(code, yes, via="door")}
 
     def handle(self, line: bytes) -> Dict[str, Any]:
         try:
             ask = json.loads(line)
             if isinstance(ask, dict) and set(ask) == {"read"}:
                 return self.read(ask["read"])
-            if isinstance(ask, dict) and set(ask) == {"answer", "yes"}:
-                return self.answer(ask["answer"], ask["yes"])
         except Exception as exc:  # the text never leaves on an error; the caller gets the kind only
             return {"error": "withheld: %s" % type(exc).__name__}
         return {"error": "unknown request"}
 
-    def serve(self, ready: Callable[[], None] = lambda: None) -> None:
-        path = self.config["socket"]
+    def _claim_socket(self) -> None:
+        path = Path(self.config["socket"])
+        folder = os.lstat(path.parent)
+        if not stat.S_ISDIR(folder.st_mode) or folder.st_uid not in (0, os.geteuid()) or folder.st_mode & 0o022:
+            raise SystemExit("door: %s must belong to root or the door's user, and nobody else may write to it" % path.parent)
         try:
             if stat.S_ISSOCK(os.lstat(path).st_mode):
                 os.unlink(path)
         except FileNotFoundError:
             pass
+
+    def serve(self, ready: Callable[[], None] = lambda: None) -> None:
+        self._claim_socket()
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as server:
             old = os.umask(0o117)  # owner and group only: put the agent's user in the socket's group
             try:
-                server.bind(path)
+                server.bind(self.config["socket"])
             finally:
                 os.umask(old)
             server.listen(8)
@@ -117,35 +143,40 @@ class Door:
                 conn, _ = server.accept()
                 with conn:
                     try:
-                        conn.settimeout(5)
-                        line = b""
-                        while b"\n" not in line and len(line) <= MAX_LINE:
-                            part = conn.recv(1024)
-                            if not part:
-                                break
-                            line += part
-                        reply = self.handle(line) if len(line) <= MAX_LINE else {"error": "request too long"}
-                        conn.settimeout(30)
-                        conn.sendall(json.dumps(reply, ensure_ascii=False).encode() + b"\n")
+                        reply = self.handle(_recv_line(conn))
+                        conn.settimeout(TALK)  # sendall treats this as one limit for the whole reply
+                        conn.sendall(json.dumps(reply, ensure_ascii=False).encode("utf-8", "replace") + b"\n")
                     except OSError:
                         continue
 
 
-def ask_door(path: str, request: Dict[str, Any], timeout: float = 60.0) -> Dict[str, Any]:
+def ask_door(path: str, source: str, timeout: float = 90.0) -> Dict[str, Any]:
     """The agent side."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as conn:
         conn.settimeout(timeout)
         conn.connect(path)
-        conn.sendall(json.dumps(request).encode() + b"\n")
+        conn.sendall(json.dumps({"read": source}).encode() + b"\n")
         with conn.makefile("rb") as f:
             return json.loads(f.readline())
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 3 and sys.argv[1] == "serve":
+def main(argv: List[str]) -> int:
+    if len(argv) == 3 and argv[0] == "read":
+        print(json.dumps(ask_door(argv[1], argv[2]), indent=1, ensure_ascii=False))
+        return 0
+    if (len(argv) == 2 and argv[0] == "serve") or (len(argv) == 4 and argv[0] == "answer" and argv[2] in ("yes", "no")):
+        if not sys.flags.isolated:
+            print("door: start me with python3 -I, or code in the current folder could run as the door", file=sys.stderr)
+            return 2
         os.umask(0o077)
-        Door(json.loads(Path(sys.argv[2]).read_text(encoding="utf-8"))).serve()
-    elif len(sys.argv) == 4 and sys.argv[1] == "read":
-        print(json.dumps(ask_door(sys.argv[2], {"read": sys.argv[3]}), indent=1, ensure_ascii=False))
-    else:
-        sys.exit("Usage: door serve <door.json> | door read <socket> <source>")
+        door = Door(json.loads(Path(argv[1]).read_text(encoding="utf-8")))
+        if argv[0] == "serve":
+            door.serve()
+        print(door.consent.answer(argv[3], argv[2] == "yes", via="door"))
+        return 0
+    print("Usage: serve <door.json> | answer <door.json> yes|no <code> | read <socket> <source>", file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
