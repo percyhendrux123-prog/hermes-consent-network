@@ -10,8 +10,8 @@ through ``hermes send``; the owner answers ``consent yes CODE`` / ``consent no C
 Outbound (``pre_tool_call`` / ``post_tool_call`` on a2a_call, a2a_orchestrate, message_agent):
 asks must declare their type, hard-denied types are never sent, and both legs are receipted.
 
-Every step writes a hash-chained receipt. Fails open for everything except the consent decision
-itself: if the policy cannot be read, the ask is denied, not allowed.
+Every step writes a hash-chained receipt. The two decisions fail closed: an inbound ask that can't be
+checked is denied, and an outbound ask that can't be checked isn't sent. Everything else fails open.
 """
 from __future__ import annotations
 
@@ -36,6 +36,7 @@ RANK = {"unsigned": 0, "signed": 1, "domain_verified": 2, "partner": 3}
 OUTBOUND_TOOLS = frozenset({"a2a_call", "a2a_orchestrate", "message_agent"})
 _PRIVACY_PREFIX = re.compile(r"^\s*\[A2A inbound[^\]]*\]\s*", re.S)
 _STATE_RE = re.compile(r"^\[[^\]\r\n]*\u00b7[ \t]*([a-z-]+)\]\r?\n")
+_MESSAGE_KEYS = ("message", "text", "task", "content")
 PENDING_CALL_MAX = 200
 
 
@@ -155,7 +156,7 @@ class ConsentNetwork:
                     reply = self.answer(m.group("code"), yes, via=platform)
                     self._notify_owner_ack(platform, reply)
                     return {"action": "skip", "reason": "consent answer recorded"}
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:  # Hermes lets the original text through if this hook raises
             log.warning("hermes-consent-network pre_gateway_dispatch: %s: %s", type(exc).__name__, exc)
             if _platform_of(getattr(event, "source", None)) == "a2a":
                 # The consent decision fails closed: an error here never lets an ask through.
@@ -360,6 +361,8 @@ class ConsentNetwork:
             notified = bool(self._notify(target, question))
         except Exception as exc:
             log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
+        if not notified:
+            log.warning("hermes-consent-network: owner question not sent; see `hermes consent pending`")
         pend.set(pkey, notified=notified, notify_to=target)
         self._receipt(event="ask", decision="ask_owner", reason=reason, decided_by="policy",
                       detail={"owner_notified": notified, "code": code}, **base)
@@ -422,15 +425,25 @@ class ConsentNetwork:
 
     @staticmethod
     def _outbound_message(args: Dict[str, Any]) -> str:
-        return _text(args.get("message") or args.get("text") or args.get("task") or args.get("content"))
+        return _text(next((args[k] for k in _MESSAGE_KEYS if args.get(k)), ""))
 
     def pre_tool_call(self, tool_name: Any = None, args: Any = None, tool_call_id: Any = None,
                       **_: Any) -> Optional[Dict[str, Any]]:
+        if tool_name == "a2a_history" and core.coerce_bool(self._cfg("block_a2a_history", True), True):
+            return {"action": "block", "message": (
+                "hermes-consent-network: saved A2A transcripts hold asks your owner hasn't allowed, so they can't be "
+                "read from here. `hermes consent receipts` shows what was asked and decided.")}
+        if tool_name not in OUTBOUND_TOOLS or not isinstance(args, dict):
+            return None
         try:
-            if tool_name not in OUTBOUND_TOOLS or not isinstance(args, dict):
-                return None
+            if sum(1 for k in _MESSAGE_KEYS if args.get(k)) > 1:
+                return {"action": "block", "message": (
+                    "hermes-consent-network: put the whole ask in one field. Two message fields were filled in, and "
+                    "only one of them would be sent.")}
             message = self._outbound_message(args)
             ask_type, ask_id, body = core.parse_ask(message)
+            if ask_id and not core.ASK_RE.match(message.lstrip()):
+                ask_type = "unspecified"  # the line has to come first, where the other side's owner sees it
             if core.coerce_bool(self._cfg("require_outbound_header", True), True) and ask_type == "unspecified":
                 return {"action": "block", "message": (
                     "hermes-consent-network: an ask to another person's agent must declare its type. Put this "
@@ -454,8 +467,9 @@ class ConsentNetwork:
                 if len(self._calls) >= PENDING_CALL_MAX:
                     self._calls.pop(next(iter(self._calls)))
                 self._calls[_text(tool_call_id)] = {"ask_id": ask_id, "peer": peer, "ask_type": ask_type}
-        except Exception as exc:
+        except (Exception, SystemExit) as exc:
             log.warning("hermes-consent-network pre_tool_call: %s: %s", type(exc).__name__, exc)
+            return {"action": "block", "message": "hermes-consent-network: this ask could not be checked, so it was not sent."}
         return None
 
     def post_tool_call(self, tool_name: Any = None, args: Any = None, result: Any = None, tool_call_id: Any = None,

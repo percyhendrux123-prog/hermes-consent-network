@@ -8,6 +8,7 @@ from __future__ import annotations
 import fcntl
 import hashlib
 import json
+import logging
 import os
 import re
 import secrets
@@ -17,7 +18,10 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
+log = logging.getLogger(__name__)
+
 DAY = 86400.0
+LOCK_WAIT_SECONDS = 10.0  # then the caller errors, and an ask that errors is denied
 GENESIS = "0" * 64
 SUMMARY_MAX = 120
 
@@ -130,9 +134,10 @@ def default_state_dir() -> Path:
 
 # -- parsing an ask --------------------------------------------------------------------------
 def parse_ask(text: str) -> Tuple[str, str, str]:
-    """(ask_type, ask_id, body). Missing header -> ("unspecified", "", text)."""
+    """(ask_type, ask_id, body). Missing header, or more than one -> ("unspecified", "", text)."""
     text = text or ""
-    m = ASK_RE.search(text)
+    headers = list(ASK_RE.finditer(text))
+    m = headers[0] if len(headers) == 1 else None
     if not m:
         return "unspecified", "", text.strip()
     ask_type = normalize_type(m.group("type")) or "unspecified"
@@ -166,12 +171,13 @@ def _scalar(raw: str) -> Any:
 
 def mini_yaml(text: str) -> Dict[str, Any]:
     """The YAML subset a peer policy needs: top-level ``key: value``, ``key: [a, b]`` and
-    ``key:`` followed by ``- item`` lines. Used only when PyYAML is not importable."""
+    ``key:`` followed by ``- item`` lines. Anything else raises, so the peer is denied instead of a
+    rule being skipped. Used only when PyYAML is not importable."""
     out: Dict[str, Any] = {}
     current: Optional[str] = None
     for line in text.splitlines():
         stripped = line.split(" #", 1)[0].rstrip() if not line.lstrip().startswith("#") else ""
-        if not stripped.strip():
+        if not stripped.strip() or stripped == "---":
             continue
         if stripped.lstrip().startswith("- ") and current is not None:
             if not isinstance(out.get(current), list):
@@ -179,12 +185,14 @@ def mini_yaml(text: str) -> Dict[str, Any]:
             out[current].append(_scalar(stripped.lstrip()[2:]))
             continue
         if ":" not in stripped or stripped.startswith((" ", "\t")):
-            continue
+            raise ValueError("policy line not understood")  # skipping it could drop a deny
         key, _, value = stripped.partition(":")
         key, value = key.strip(), value.strip()
         current = key
         if value.startswith("[") and value.endswith("]"):
             out[key] = [_scalar(v) for v in value[1:-1].split(",") if v.strip()]
+        elif value[:1] in tuple("[{|>&*!"):
+            raise ValueError("policy value not understood")
         elif value:
             out[key] = _scalar(value)
         else:
@@ -198,15 +206,23 @@ def load_yaml_text(text: str) -> Dict[str, Any]:
     except Exception:
         return mini_yaml(text)
     data = yaml.safe_load(text)
-    return data if isinstance(data, dict) else {}
+    if data is not None and not isinstance(data, dict):
+        raise ValueError("policy must be a mapping")
+    return data or {}
 
 
 def _type_set(value: Any) -> frozenset:
+    """Ask types from one policy line. A name that isn't one raises: dropping it could drop a deny."""
+    if value is None:
+        return frozenset()
     if isinstance(value, str):
         value = [value]
     if not isinstance(value, (list, tuple)):
-        return frozenset()
-    return frozenset(t for t in (normalize_type(v) for v in value) if t)
+        raise ValueError("expected a list of ask types")
+    types = [normalize_type(v) for v in value]
+    if not all(types):
+        raise ValueError("not an ask type (use letters, digits and _)")
+    return frozenset(types)
 
 
 class Policy:
@@ -220,7 +236,7 @@ class Policy:
         self.allow = _type_set(data.get("allow"))
         self.deny = _type_set(data.get("deny"))
         self.ask_owner = _type_set(data.get("ask_owner"))
-        self.max_pending = int(coerce_float(data.get("max_pending"), 3) or 3)
+        self.max_pending = int(coerce_float(data.get("max_pending"), 3))
         # Trust floor per ask type (identity.py levels): unsigned < signed < domain_verified < partner.
         # A partner is a peer the owner listed by name: an A2A token peer with a policy file, or a
         # signature-verified domain with its own peers/<domain>.yaml.
@@ -248,22 +264,27 @@ class Policy:
 
 
 def load_policy(peers_dir: Path, peer: str) -> Optional[Policy]:
-    """The peer's policy, or None (no file, unsafe name, unreadable, or symlinked)."""
+    """The peer's policy, or None (no file, unsafe name, unreadable, malformed, or symlinked)."""
     name = safe_name(peer)
     if not name:
         return None
+    try:
+        present = os.listdir(peers_dir)  # exact names: a case-insensitive disk must not match Bob to bob
+    except OSError:
+        return None
     for suffix in (".yaml", ".yml"):
         path = Path(peers_dir) / (name + suffix)
-        if path.is_symlink() or not path.is_file():
+        if path.name not in present or path.is_symlink() or not path.is_file():
             continue
         try:
             data = load_yaml_text(path.read_text(encoding="utf-8"))
-        except Exception:
+            declared = safe_name(data.get("peer")) if data.get("peer") is not None else name
+            if declared != name:
+                return None  # a file that names a different peer is not this peer's consent
+            return Policy(name, data, str(path))
+        except Exception as exc:
+            log.warning("hermes-consent-network: policy file %s refused, peer denied: %s", path.name, type(exc).__name__)
             return None
-        declared = safe_name(data.get("peer")) if data.get("peer") is not None else name
-        if declared != name:
-            return None  # a file that names a different peer is not this peer's consent
-        return Policy(name, data, str(path))
     return None
 
 
@@ -286,9 +307,20 @@ class _FileLock:
     def __enter__(self):
         _ensure_dir(self.path.parent)
         self.fd = os.open(str(self.path), os.O_CREAT | os.O_RDWR | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        os.fchmod(self.fd, 0o600)
-        fcntl.flock(self.fd, fcntl.LOCK_EX)
-        return self
+        try:
+            os.fchmod(self.fd, 0o600)
+            deadline = time.monotonic() + LOCK_WAIT_SECONDS
+            while True:
+                try:
+                    fcntl.flock(self.fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    return self
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("lock busy: %s" % self.path.name) from None
+                    time.sleep(0.02)
+        except BaseException:
+            os.close(self.fd)
+            raise
 
     def __exit__(self, *exc):
         try:
@@ -515,8 +547,18 @@ class Receipts:
             return 0, GENESIS
         if not lines:
             return 0, GENESIS
-        last = json.loads(lines[-1].decode("utf-8"))
-        return int(last["seq"]), str(last["hash"])
+        for line in reversed(lines):  # a torn last line (killed mid-write) must not stop every later receipt
+            try:
+                last = json.loads(line.decode("utf-8"))
+                return int(last["seq"]), str(last["hash"])
+            except (ValueError, KeyError, TypeError):
+                continue
+        raise ValueError("no readable receipt at the end of the file")
+
+    def _ends_with_newline(self) -> bool:
+        with open(self.path, "rb") as fh:
+            fh.seek(-1, os.SEEK_END)
+            return fh.read(1) == b"\n"
 
     def append(self, now: float, *, signer: Optional[Callable[[Dict[str, Any]], Dict[str, Any]]] = None,
                **fields: Any) -> Dict[str, Any]:
@@ -535,8 +577,17 @@ class Receipts:
             fd = os.open(str(self.path), os.O_CREAT | os.O_APPEND | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
                 os.fchmod(fd, 0o600)
-                os.write(fd, (json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8"))
-                os.fsync(fd)
+                size = os.fstat(fd).st_size
+                line = (json.dumps(rec, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
+                if size and not self._ends_with_newline():
+                    line = b"\n" + line
+                try:
+                    if os.write(fd, line) != len(line):
+                        raise OSError("short write")
+                    os.fsync(fd)
+                except OSError:
+                    os.ftruncate(fd, size)  # a full disk leaves no half line behind
+                    raise
             finally:
                 os.close(fd)
             return rec
