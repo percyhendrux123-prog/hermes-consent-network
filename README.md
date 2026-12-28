@@ -147,7 +147,7 @@ The pattern already runs between two real Hermes installs: an operator's agent a
 - Outbound covers the three tools `a2a_call`, `a2a_orchestrate` and `message_agent`. Email, chat, an MCP tool or a script that talks to another agent isn't checked or receipted. Neither is an outbound call blocked for having no clear type.
 - `/consent approve` in a session works for anyone Hermes lets run slash commands there. `owner_ids` applies to the typed `consent yes CODE` form only.
 - If another plugin's `pre_gateway_dispatch` answers first with its own rewrite or `allow`, Hermes uses that one. If this plugin fails to load, nothing is checked: `hermes plugins list` shows it.
-- A stuck state lock is given 10 seconds, then the ask is denied. Sending your question can hold the gateway for up to 30 seconds.
+- A stuck state lock is given 5 seconds, then the ask is denied. Sending your question can hold the gateway for up to 30 seconds.
 - If a receipt can't be written (full disk, unreadable signing key), the decision still stands and the Hermes log says so. An allowed ask whose claim can't be saved is denied.
 - `store_summary: false` covers receipts only. `pending.json` keeps up to 2,000 characters of an ask that went to you, and `declines.json` up to 400, in owner-only files. Answered asks and receipts are not cleaned up.
 - Covers A2A asks that reach the gateway's normal inbound path (`pre_gateway_dispatch`). A2A agents served for another profile through `forward_to_owner` skip that hook today. That path is not covered (checked against source; not run live).
@@ -156,6 +156,7 @@ The pattern already runs between two real Hermes installs: an operator's agent a
 - A signed peer export requires a trusted local copy of that peer's public key directory. `compare` does not discover keys or fetch receipt-supplied URLs; unsigned receipts remain usable but do not authenticate the peer. Compare uses the latest substantive reply for each ID and reports ambiguous or nonreciprocal IDs rather than merging them. Use fresh IDs for new exchanges. Older exports may have hashed the caller's transport header along with the reply, causing a mismatch.
 - Ask types are declared by the asking agent. The plugin trusts the peer's identity (from A2A credentials), not its labels. That's why unknown and unlabeled asks go to the owner and labels can't open hard-denied types. A peer that mislabels a pricing ask as `status_question` gets an allowed status question. The model is told to do only what that type needs, and the receipt records the label it used.
 - Not in daily use yet. `hermes plugins validate` passes, and an installed copy in a throwaway Hermes home ran `hermes consent` and blocked calls through Hermes's own hook path (Hermes 1.1.1). With `plugins.isolation: host`, Hermes doesn't register `hermes consent`; use `/consent`.
+- An ask longer than 32,000 characters is denied without being read.
 
 ## Tests
 

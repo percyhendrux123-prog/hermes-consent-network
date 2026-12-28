@@ -1,7 +1,5 @@
 # Security
 
-Please report a security problem privately. On GitHub, open this repository's **Security** tab and choose **Report a vulnerability**. Don't open a public issue for it.
+Found a way past a check, or a claim here that isn't true? Please report it privately: **Security** tab, then **Report a vulnerability**. You'll be credited if you want to be.
 
-Say what you did, what happened and what you expected, with the version or commit. Leave out real names, messages and keys.
-
-Fixes go to the latest version on `main`. Things this project already knows it doesn't cover are in the README under **Known limits**. A way around something the README says it does cover is what we most want to hear about.
+Useful to include: the version, the message or setup that gets through, and what reached the model. Things already listed under **Known limits** in the README are known, but a better fix for one is welcome.

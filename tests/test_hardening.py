@@ -70,7 +70,7 @@ class TestInbound(Base):
         fd = os.open(self.dir / "pending.lock", os.O_CREAT | os.O_RDWR)
         fcntl.flock(fd, fcntl.LOCK_EX)
         try:
-            with mock.patch.object(core, "LOCK_WAIT_SECONDS", 0.1):
+            with mock.patch.object(core, "LOCK_WAIT", 0.1):
                 out = self.ask("status_question", "LOCK0001", "secret words")
         finally:
             os.close(fd)
