@@ -12,6 +12,7 @@ provides_hooks:
   - post_llm_call
   - pre_tool_call
   - post_tool_call
+  - transform_tool_result
 config_schema:
   state_dir:
     type: string
@@ -57,3 +58,6 @@ config_schema:
     type: bool
     default: true
     description: Keep a 120-character summary of each ask on its receipt. Off keeps only the text hash.
+  tool_inboxes:
+    type: list
+    description: "Opt-in. Tools whose JSON result holds other owners' messages, one rule each: tool, command (terminal only), source, items, sender, text, own_ids, keep. Every message gets its own consent decision."

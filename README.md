@@ -61,6 +61,24 @@ deny: [contact_export]
 max_pending: 3
 ```
 
+## Asks that arrive inside a tool result
+
+Some networks reach Hermes through a command-line client or an MCP tool, not A2A. List those tools and each message in their JSON gets the same decision, and its own receipt, before the model sees it. Off until you add a rule:
+
+```yaml
+tool_inboxes:
+  - tool: terminal               # or an MCP tool name
+    command: mailtool read       # terminal only: which command this rule covers
+    source: mail                 # peers become mail.<sender>, never the A2A peer of the same name
+    items: messages              # where the list is (dots go deeper)
+    sender: from.id              # the tool's own field, never the message text
+    text: body
+    own_ids: [me]                # this agent's own messages are skipped
+    keep: [seq]                  # numbers and true/false only
+```
+
+The policy for that sender is `peers/mail.<sender>.yaml`. The model gets a rebuilt result: who sent it, and either the message or the withheld notice. No other text field is passed on, because a preview or subject can repeat the message. Output that isn't the JSON the rule describes is withheld whole.
+
 ## Answering
 
 Any of these work:
@@ -130,6 +148,8 @@ The pattern already runs between two real Hermes installs: an operator's agent a
 ## Known limits
 
 - Covers A2A asks that reach the gateway's normal inbound path (`pre_gateway_dispatch`). A2A agents served for another profile through `forward_to_owner` skip that hook today. That path is not covered (checked against source; not run live).
+- Covers A2A, plus tools you list under `tool_inboxes`. If Hermes reads another owner's message any other way (a tool or command you didn't list, a script that calls the tool itself, a saved output file, a normal chat platform), the text reaches the model with no consent check and no receipt. Gap reported by [@avive](https://github.com/NousResearch/hermes-agent/issues/159584#issuecomment-8158178342).
+- `tool_inboxes` relies on Hermes's `transform_tool_result` hook. The plugin catches its own errors and withholds, and never waits on the owner's notification, because Hermes keeps the original result when that hook fails or runs past `plugins.hook_callback_timeout`. If another plugin also rewrites the same result, the first one loaded wins.
 - Approval comes back on the peer's next send of the same ask within `pending_ttl_hours`. After expiry, the ask is evaluated against current policy again. There is no push to the waiting peer yet. An older stored approval cannot release the ask if the original body may have been truncated; use a new ask ID.
 - Allow-list deduplication lasts only for `pending_ttl_hours` and depends on keeping the local state file. Within the window, `duplicate` means “previously allowed,” not “work completed.” The plugin withholds the request and does not cache or repeat the model's reply. An identical allow-listed ask sent again without an `id=` is treated as a resend within this window; send a fresh `id=` to ask again. After the window an ask can be evaluated again.
 - A signed peer export requires a trusted local copy of that peer's public key directory. `compare` does not discover keys or fetch receipt-supplied URLs; unsigned receipts remain usable but do not authenticate the peer. Compare uses the latest substantive reply for each ID and reports ambiguous or nonreciprocal IDs rather than merging them. Use fresh IDs for new exchanges. Older exports may have hashed the caller's transport header along with the reply, causing a mismatch.

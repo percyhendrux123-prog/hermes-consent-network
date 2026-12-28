@@ -722,7 +722,8 @@ class TestRegister(unittest.TestCase):
             register_cli_command=lambda name, help, setup, handler, **kw: calls["cli"].append(name))
         plugin_mod.register(ctx)
         self.assertEqual(sorted(calls["hooks"]), ["post_llm_call", "post_tool_call", "pre_gateway_dispatch",
-                                                  "pre_tool_call"])
+                                                  "pre_tool_call",
+                                                   "transform_tool_result"])
         self.assertEqual((calls["commands"], calls["cli"]), (["consent"], ["consent"]))
 
     def test_cli_parser(self):

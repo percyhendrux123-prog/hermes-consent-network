@@ -10,6 +10,8 @@ through ``hermes send``; the owner answers ``consent yes CODE`` / ``consent no C
 Outbound (``pre_tool_call`` / ``post_tool_call`` on a2a_call, a2a_orchestrate, message_agent):
 asks must declare their type, hard-denied types are never sent, and both legs are receipted.
 
+Inside a tool result (``transform_tool_result``, opt-in per tool): see ``inbox.py``.
+
 Every step writes a hash-chained receipt. Fails open for everything except the consent decision
 itself: if the policy cannot be read, the ask is denied, not allowed.
 """
@@ -19,11 +21,12 @@ import logging
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any, Callable, Dict, Optional
 
-from . import core
+from . import core, inbox
 
 try:  # agent identity needs `cryptography` (Ed25519); without it the plugin runs exactly as before
     from . import identity as idm
@@ -220,7 +223,8 @@ class ConsentNetwork:
             return domain, pol, "domain_verified", fields
         return a2a_peer or "unknown", None, "unsigned", fields
 
-    def inbound(self, peer: str, text: str, identity: Any = None) -> Dict[str, Any]:
+    def inbound(self, peer: str, text: str, identity: Any = None,
+                notify: Optional[Callable[[str, str], bool]] = None) -> Dict[str, Any]:
         now = self._clock()
         body_full = _PRIVACY_PREFIX.sub("", text or "", count=1)
         ask_type, ask_id, body = core.parse_ask(body_full)
@@ -357,7 +361,7 @@ class ConsentNetwork:
                     % (peer, ask_type, core.one_line(body, 200), code, code))
         notified = False
         try:
-            notified = bool(self._notify(target, question))
+            notified = bool((notify or self._notify)(target, question))
         except Exception as exc:
             log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
         pend.set(pkey, notified=notified, notify_to=target)
@@ -485,6 +489,40 @@ class ConsentNetwork:
         except Exception as exc:
             log.warning("hermes-consent-network post_tool_call: %s: %s", type(exc).__name__, exc)
 
+    # -- asks inside a tool result ------------------------------------------------------------
+    def _notify_soon(self, target: str, text: str) -> bool:
+        """Ask the owner without waiting. Hermes abandons a slow hook and keeps the ORIGINAL result, so a
+        slow send here would hand the model the text this hook exists to withhold."""
+        threading.Thread(target=self._notify_quietly, args=(target, text), daemon=True,
+                         name="consent-network-notify").start()
+        return True
+
+    def _notify_quietly(self, target: str, text: str) -> None:
+        try:
+            if not self._notify(target, text):
+                log.warning("hermes-consent-network: owner question not sent; see /consent pending")
+        except Exception as exc:
+            log.warning("hermes-consent-network: notify raised %s", type(exc).__name__)
+
+    def transform_tool_result(self, tool_name: Any = None, args: Any = None, result: Any = None,
+                              **_: Any) -> Optional[str]:
+        """Opt-in (``tool_inboxes``). Never raises: an error here would let the original result through."""
+        rule = None
+        try:
+            rule = inbox.matching_rule(self._cfg("tool_inboxes", []), tool_name, args)
+            if rule is None:
+                return None
+            return inbox.screen(rule, tool_name, result,
+                                lambda peer, text: self.inbound(peer, text, notify=self._notify_soon))
+        except inbox.Unreadable as exc:
+            why = str(exc)
+        except Exception as exc:
+            log.warning("hermes-consent-network transform_tool_result: %s: %s", type(exc).__name__, exc)
+            why = "consent check failed"
+        self._receipt(event="tool_result", direction="in", ask_id="-", peer="unknown", ask_type="unspecified",
+                      decision="deny", reason="tool_result_unreadable", decided_by="policy", detail={"tool": str(tool_name)})
+        return inbox.WITHHELD % why
+
     # -- /consent ---------------------------------------------------------------------------
     def command(self, raw_args: str = "") -> str:
         from . import cli
@@ -509,6 +547,7 @@ def register(ctx) -> None:
     ctx.register_hook("post_llm_call", plugin.post_llm_call)
     ctx.register_hook("pre_tool_call", plugin.pre_tool_call)
     ctx.register_hook("post_tool_call", plugin.post_tool_call)
+    ctx.register_hook("transform_tool_result", plugin.transform_tool_result)
     ctx.register_command("consent", plugin.command,
                          description="Agent-to-agent consent: pending asks, approve/deny, receipts",
                          args_hint="pending | approve <code> | deny <code> | receipts | verify | declines")
