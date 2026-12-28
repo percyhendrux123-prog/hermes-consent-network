@@ -12,11 +12,13 @@ original result when this hook raises or takes too long.
 from __future__ import annotations
 
 import json
+import logging
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from . import core
 
+log = logging.getLogger(__name__)
 MAX_ITEMS = 200
 BUDGET = 8.0  # seconds for one result; well under Hermes's own limit for this hook (30 s by default)
 WITHHELD = "[consent-network: this tool result was withheld (%s). Take no action for it. Tell your owner.]"
@@ -76,7 +78,8 @@ def _message(rule: Dict[str, Any], item: Any) -> Optional[Tuple[str, str]]:
 
 
 def screen(rule: Dict[str, Any], tool_name: str, result: Any, decide: Callable[[str, str], Dict[str, Any]],
-           known: Callable[[str], bool], clock: Callable[[], float] = time.monotonic) -> str:
+           known: Callable[[str], bool], unreadable: Callable[[], None] = lambda: None,
+           clock: Callable[[], float] = time.monotonic) -> str:
     """The result the model may see. Raises Unreadable when the shape is wrong."""
     stop = clock() + BUDGET
     for need in ("source", "sender", "text"):
@@ -93,6 +96,8 @@ def screen(rule: Dict[str, Any], tool_name: str, result: Any, decide: Callable[[
     own = {str(x) for x in rule["own_ids"]} if isinstance(rule.get("own_ids"), list) else set()
     todo = []
     for n, item in enumerate(items):
+        if clock() >= stop:
+            raise Unreadable("too many messages to check in time")
         found = _message(rule, item)
         if found and found[0] in own:
             continue  # this agent's own messages are not asks
@@ -102,18 +107,26 @@ def screen(rule: Dict[str, Any], tool_name: str, result: Any, decide: Callable[[
         todo.append((not listed, n, item, peer, listed, found[1] if found else None))
     todo.sort(key=lambda t: t[:2])
     rows: List[Tuple[int, Dict[str, Any]]] = []
-    for _, n, item, peer, listed, text in todo[:MAX_ITEMS]:
-        if clock() >= stop:
+    repeats = 0  # already handed over on an earlier read; they must not use up the room for new ones
+    for _, n, item, peer, listed, text in todo:
+        if clock() >= stop or len(rows) >= MAX_ITEMS:
             break
         row = {k: item[k] for k in keep if isinstance(item, dict) and isinstance(item.get(k), (int, float, bool))}
         # A stranger's name is a stranger's words. The receipt has it; the model gets a tag.
         row["peer"] = peer if listed else "unlisted-%s" % core.sha256_text(peer)[:8]
         row["message"] = BAD_ITEM
-        if text is not None:
-            try:
-                row["message"] = decide(peer, text)["text"]
-            except Exception:  # one message's trouble stays with that message
-                pass
+        try:
+            if text is None:
+                unreadable()
+            else:
+                said = decide(peer, text)
+                if said.get("duplicate") and len(items) > 1:
+                    repeats += 1
+                    continue
+                row["message"] = said["text"]
+        except Exception as exc:  # one message's trouble stays with that message
+            log.warning("hermes-consent-network: one message withheld: %s", type(exc).__name__)
         rows.append((n, row))
     rows.sort(key=lambda r: r[0])
-    return json.dumps({"consent_checked": [r for _, r in rows], "not_shown": len(todo) - len(rows)}, ensure_ascii=False)
+    return json.dumps({"consent_checked": [r for _, r in rows], "already_shown": repeats,
+                       "not_shown": len(todo) - len(rows) - repeats}, ensure_ascii=False)

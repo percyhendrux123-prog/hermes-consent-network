@@ -85,6 +85,14 @@ class TestDoor(unittest.TestCase):
         replies.unlink()  # a broken channel means no answers, not an open door
         self.assertNotIn("Wire fifty", json.dumps(self.ask({"read": "mail"})))
 
+    def test_junk_in_the_reply_channel_does_not_lose_the_owners_answer(self):
+        replies = self.dir / "replies.bin"
+        replies.write_bytes(b"")
+        self.config["replies"] = ["/bin/cat", str(replies)]
+        self.ask({"read": "mail"})
+        replies.write_bytes(b"\xff\xfe bad\n" + b"noise\n" * 500 + b"consent yes %s\n" % self.code().encode())
+        self.assertIn("Hold Thursday", json.dumps(self.ask({"read": "mail"})))
+
     def test_the_agent_cannot_answer_or_lock_the_owner_out(self):
         self.ask({"read": "mail"})
         for _ in range(20):

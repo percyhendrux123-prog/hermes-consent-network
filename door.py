@@ -11,7 +11,9 @@ The owner answers as the door's user, never through the agent:
   sudo -u door consent-door answer /var/lib/consent/door.json yes K7Q2XM
 
 or from a phone: `replies` is a command of the owner's that prints new "consent yes CODE" lines from a
-channel only the door can read (its own bot, not the agent's chat). The door runs it before each read.
+channel only the door can read (its own bot, not the agent's chat). It must print only messages sent by the
+owner's own account: anyone else whose lines it prints could try codes. The door runs it before each read.
+`fetch` should return unread messages only, or old ones will take up the time a read has.
 
   {"socket": "/run/consent/door.sock", "state_dir": "/var/lib/consent",
    "notify": ["/usr/local/bin/tell-owner"],          question on stdin
@@ -44,7 +46,7 @@ MAX_FETCH = 4 * 1024 * 1024
 TALK = 5.0  # seconds for one caller to send its whole request, and again to take the reply
 
 
-def _run(argv: Any, text: str = "", timeout: float = 15.0) -> str:
+def _run(argv: Any, text: str = "", timeout: float = 15.0, errors: str = "strict") -> str:
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv) or not argv[0].startswith("/"):
         raise inbox.Unreadable("a command must be a list that starts with an absolute path")
     env = {"PATH": "/usr/bin:/bin", "LANG": "C.UTF-8", "HOME": pwd.getpwuid(os.geteuid()).pw_dir}
@@ -52,7 +54,7 @@ def _run(argv: Any, text: str = "", timeout: float = 15.0) -> str:
                           env=env, cwd="/")
     if proc.returncode != 0 or len(proc.stdout) > MAX_FETCH:
         raise inbox.Unreadable("a command of the door failed")
-    return proc.stdout.decode("utf-8")
+    return proc.stdout.decode("utf-8", errors)
 
 
 def _recv_line(conn: socket.socket) -> bytes:
@@ -88,13 +90,13 @@ class Door:
         if not self.config.get("replies"):
             return []
         try:
-            lines = _run(self.config["replies"], timeout=10.0).splitlines()
+            lines = _run(self.config["replies"], timeout=10.0, errors="replace").splitlines()
         except (inbox.Unreadable, OSError, ValueError, subprocess.SubprocessError):
             return []  # no answers yet; every ask stays waiting
-        done = []
-        for line in lines[:100]:
-            m = core.ANSWER_RE.match(line[:200])
-            if m:
+        done: List[str] = []
+        for line in lines:
+            m = core.ANSWER_RE.match(line) if len(line) <= 200 else None
+            if m and len(done) < 100:
                 done.append(self.consent.answer(m.group("code"), m.group("answer").lower() in ("yes", "approve"), via="door"))
         return done
 
@@ -105,7 +107,8 @@ class Door:
         self.take_replies()
         try:
             return json.loads(inbox.screen(dict(rule, source=source), "door", _run(rule.get("fetch")),
-                                           lambda peer, text: self.consent.inbound(peer, text, outside=True), self.consent.knows))
+                                           lambda peer, text: self.consent.inbound(peer, text, outside=True),
+                                           self.consent.knows(), self.consent.unreadable_message))
         except inbox.Unreadable as exc:
             return {"error": "withheld: %s" % exc}
 

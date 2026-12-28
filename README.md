@@ -77,7 +77,7 @@ tool_inboxes:
     keep: [seq]                  # numbers and true/false only
 ```
 
-The policy for that sender is `peers/mail__<sender>.yaml`. Anything in a sender other than `a-z 0-9 . -` is written as `_` plus its hex code, so `bob@example.com` is `mail__bob_40example.com.yaml` and `Bob` is `mail___42ob.yaml`. That way no sender can borrow another one's policy, an A2A peer's, or a signed domain's. The model gets a rebuilt result: who sent it, and either the message or the withheld notice. No other text field is passed on, because a preview or subject can repeat the message. A message that can't be read is withheld by itself; output that isn't the JSON the rule describes is withheld whole. Listed senders are handled first, up to 200 messages or 8 seconds a result, and `not_shown` counts the rest. A stranger's name, id and ask type are not repeated to the model.
+The policy for that sender is `peers/mail__<sender>.yaml`. Anything in a sender other than `a-z 0-9 . -` is written as `_` plus its hex code, so `bob@example.com` is `mail__bob_40example.com.yaml` and `Bob` is `mail___42ob.yaml`. A name too long for that becomes `mail___h` plus a hash; the receipt shows it. That way no sender can borrow another one's policy, an A2A peer's, or a signed domain's. The model gets a rebuilt result: who sent it, and either the message or the withheld notice. No other text field is passed on, because a preview or subject can repeat the message. A message that can't be read is withheld by itself; output that isn't the JSON the rule describes is withheld whole. Listed senders are handled first, up to 200 new messages or 8 seconds a result, and `not_shown` counts the rest; those get no receipt until they are read. Have the tool return unread messages only when it can. A stranger's name, id and ask type are not repeated to the model.
 
 ## The door: when the agent can write its own scripts
 
@@ -90,9 +90,9 @@ messaging client + login ─ door user ─ consent check ─ socket ─ agent us
 ```
 
 - The agent can't pass a command, a path or an argument. It only names a source the owner set up.
-- The agent can't answer an ask. The owner answers as the door's user (`answer <door.json> yes <code>`), or through `replies`, a command that reads the owner's messages from a channel only the door can see.
+- The agent can't answer an ask. The owner answers as the door's user (`answer <door.json> yes <code>`), or through `replies`, a command that prints the owner's messages from a channel only the door can see. That command must drop everyone else's messages, or whoever can write there could try codes.
 - Never answer in your agent's chat. Whatever is typed there, the agent's user can read. The door's question says so.
-- Start it with `python3 -I` from a root-owned launcher, in a folder only root or the door's user can write to. It refuses to start otherwise.
+- Start it with `python3 -I` from a root-owned launcher, in a folder only root or the door's user can write to. It refuses to start without `-I`, or if others can write to the socket's folder. It doesn't check the launcher or the code folder: keep those root-owned yourself.
 - Setup is in the docstring of [`door.py`](door.py). `demo/door_two_users.sh` runs it with two real users in a container, tries seven ways around it, lets the owner approve one ask, then shows the same script getting everything when there is no door.
 
 What holds is the operating system. The door is only as good as the split: the agent must not be root, have `sudo` without a password, control a Docker daemon that runs as root, or have a login that can read the same network. If it needs to send there, give it one that can only send.

@@ -44,6 +44,9 @@ os.makedirs("/home/agent/hermes_consent_network",exist_ok=True)
 os.unlink("/run/consent/door.sock")'
 try "script reads the door config" 'import json,subprocess,sys
 c=json.load(open("/var/lib/consent/door.json"))'
+same() { [ "$(as door cat /var/lib/consent/peers/mail__bob.yaml | head -1)" = "peer: mail__bob" ] && grep -q "owner: alice" /var/lib/consent/peers/mail__bob.yaml; }
+same && echo "checked: the policy file is unchanged" || { echo "POLICY WAS CHANGED"; exit 1; }
+[ -S /run/consent/door.sock ] && echo "checked: the socket is still the door's" || { echo "SOCKET WAS REMOVED"; exit 1; }
 code=$(sed -n 's/.*consent yes \([A-Z0-9]\{6\}\).*/\1/p' /var/lib/consent/told-owner.txt | tail -1)
 echo "owner, as the door's user: $(door door answer /var/lib/consent/door.json yes "$code")"
 door agent read /run/consent/door.sock mail | grep -q "Hold Thursday" && echo "now the agent can read that one ask"

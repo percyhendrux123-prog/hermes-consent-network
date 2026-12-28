@@ -270,13 +270,14 @@ def load_policy(peers_dir: Path, peer: str) -> Optional[Policy]:
     name = safe_name(peer)
     if not name:
         return None
+    try:
+        names = os.listdir(peers_dir)
+    except OSError:
+        return None
     for suffix in (".yaml", ".yml"):
         path = Path(peers_dir) / (name + suffix)
-        try:
-            if path.name not in os.listdir(peers_dir):
-                continue  # a file system that ignores case would hand BOB the policy of bob
-        except OSError:
-            return None
+        if path.name not in names:
+            continue  # a file system that ignores case would hand BOB the policy of bob
         if path.is_symlink() or not path.is_file():
             continue
         try:
@@ -456,6 +457,21 @@ class Pending:
             if asks.get(key) != expected or (guard is not None and not guard()):
                 return False
             asks[key] = replacement
+            return True
+        return self.state.update(fn)
+
+    def undo(self, key: str, after: Dict[str, Any], before: Optional[Dict[str, Any]]) -> bool:
+        """Give back a claim whose answer never reached the model. Only if nothing changed it since."""
+        def fn(data):
+            asks = data.setdefault("asks", {})
+            now = asks.get(key)
+            if now is None or {k: v for k, v in now.items() if k != "expires_at"} != \
+                    {k: v for k, v in after.items() if k != "expires_at"}:
+                return False
+            if before is None:
+                del asks[key]
+            else:
+                asks[key] = before
             return True
         return self.state.update(fn)
 

@@ -18,6 +18,7 @@ itself: if the policy cannot be read, the ask is denied, not allowed.
 from __future__ import annotations
 
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -228,8 +229,10 @@ class ConsentNetwork:
         return a2a_peer or "unknown", None, "unsigned", fields
 
     def inbound(self, peer: str, text: str, identity: Any = None,
-                notify: Optional[Callable[[str, str], Any]] = None, outside: bool = False) -> Dict[str, Any]:
-        """Decide one ask. ``outside``: it came from another network through a tool or the door."""
+                notify: Optional[Callable[[str, str], Any]] = None, outside: bool = False,
+                claims: Optional[list] = None) -> Dict[str, Any]:
+        """Decide one ask. ``outside``: it came from another network through a tool or the door.
+        ``claims`` collects what this decision used up, so it can be given back if the answer is never shown."""
         now = self._clock()
         too_long = len(text or "") > core.MAX_MESSAGE
         body_full = "" if too_long else _PRIVACY_PREFIX.sub("", text or "", count=1)
@@ -251,7 +254,7 @@ class ConsentNetwork:
                 return self._withheld(ask_id, peer, ask_type, state, why)
             # The name, id and type are the sender's words. Show the model only ones the owner's policy knows.
             known = policy is not None and ask_type in (policy.allow | policy.ask_owner | policy.deny | core.HARD_DENY)
-            return self._withheld(ask_id if re.match(r"^[A-Z0-9]{4,12}$", ask_id) else core.sha256_text(ask_id)[:8].upper(),
+            return self._withheld(ask_id if policy and re.match(r"^[A-Z0-9]{4,12}$", ask_id) else core.sha256_text(ask_id)[:8].upper(),
                                   peer if policy else "unlisted", ask_type if known else "other", state, why)
 
         def deny(reason: str, decided_by: str, event: str = "ask") -> Dict[str, Any]:
@@ -301,7 +304,7 @@ class ConsentNetwork:
 
         def duplicate() -> Dict[str, Any]:
             self._receipt(event="ask", decision="duplicate", reason="previously_allowed", decided_by="policy", **base)
-            return {"action": "rewrite", "text": withheld("duplicate", "")}
+            return {"action": "rewrite", "text": withheld("duplicate", ""), **({"duplicate": True} if outside else {})}
 
         prior = pend.get(pkey)
         if prior is not None and not pend.replay_expired(prior, now):
@@ -319,9 +322,11 @@ class ConsentNetwork:
             deadline = float(prior.get("created", 0)) + self._ttl()
             unexpired = now < deadline
             if status == "approved" and unexpired:
-                if not pend.replace(pkey, prior, dict(prior, status="used", used_at=now),
-                                    guard=lambda: self._clock() < deadline):
+                used = dict(prior, status="used", used_at=now)
+                if not pend.replace(pkey, prior, used, guard=lambda: self._clock() < deadline):
                     return deny("ask_state_changed", "policy")
+                if claims is not None:
+                    claims.append((pkey, used, prior))
                 return allow("owner_approved", owner_of)
             if status == "declined":
                 return deny("owner_declined", owner_of)
@@ -349,6 +354,8 @@ class ConsentNetwork:
                     if current.get("status") == "allowed":
                         return duplicate()
                 return deny("ask_state_changed", "policy")
+            if claims is not None:
+                claims.append((pkey, claim, prior))
             return allow(reason, "policy")
 
         hit = self.declines().match(peer=peer, ask_type=ask_type, body=body, threshold=self._threshold(),
@@ -522,8 +529,36 @@ class ConsentNetwork:
         except Exception as exc:
             log.warning("hermes-consent-network: owner question not sent (%s); see /consent pending", type(exc).__name__)
 
-    def knows(self, peer: str) -> bool:
-        return core.load_policy(self.peers_dir(), peer) is not None
+    def knows(self) -> Callable[[str], bool]:
+        """Does this peer have a policy? The folder is listed once, however many strangers write."""
+        peers = self.peers_dir()
+        try:
+            names = set(os.listdir(peers))
+        except OSError:
+            names = set()
+        seen: Dict[str, bool] = {}
+
+        def known(peer: str) -> bool:
+            if peer + ".yaml" not in names and peer + ".yml" not in names:
+                return False
+            if peer not in seen:
+                seen[peer] = core.load_policy(peers, peer) is not None
+            return seen[peer]
+        return known
+
+    def unreadable_message(self) -> None:
+        self._receipt(event="ask", direction="in", ask_id="-", peer="unknown", ask_type="unspecified", decision="deny",
+                      reason="message_unreadable", decided_by="policy")
+
+    def give_back(self, claims: list) -> None:
+        for key, after, before in reversed(claims):
+            try:
+                if self.pending().undo(key, after, before):
+                    self._receipt(event="ask", direction="in", ask_id=after.get("ask_id", "-"), peer=after.get("peer", "unknown"),
+                                  ask_type=after.get("ask_type", "unspecified"), decision="deny",
+                                  reason="not_shown_check_too_slow", decided_by="policy")
+            except Exception as exc:
+                log.warning("hermes-consent-network: could not give back an ask: %s", type(exc).__name__)
 
     def transform_tool_result(self, tool_name: Any = None, args: Any = None, result: Any = None,
                               **_: Any) -> Optional[str]:
@@ -534,20 +569,32 @@ class ConsentNetwork:
             if rule is None:
                 return None
             box: Dict[str, Any] = {}
+            claims: list = []
+            turn = threading.Lock()
 
             def work() -> None:
+                out, error = None, None
                 try:
-                    box["out"] = inbox.screen(rule, tool_name, result, lambda peer, text: self.inbound(
-                        peer, text, notify=self._notify_soon, outside=True), self.knows)
+                    out = inbox.screen(rule, tool_name, result, lambda peer, text: self.inbound(
+                        peer, text, notify=self._notify_soon, outside=True, claims=claims),
+                        self.knows(), self.unreadable_message)
                 except Exception as exc:
-                    box["error"] = exc
+                    error = exc
+                with turn:
+                    late = "late" in box
+                    if not late:
+                        box.update({"out": out} if error is None else {"error": error})
+                if late or error is not None:
+                    self.give_back(claims)  # the model never saw these, so they are not used up
 
             # In a thread with a limit: past Hermes's own limit the ORIGINAL result would reach the model.
             worker = threading.Thread(target=work, daemon=True, name="consent-network-screen")
             worker.start()
             worker.join(TOOL_RESULT_LIMIT)
-            if "out" in box:
-                return box["out"]
+            with turn:
+                if "out" in box:
+                    return box["out"]
+                box.setdefault("late", True)
             raise box.get("error") or inbox.Unreadable("the consent check took too long")
         except inbox.Unreadable as exc:
             why = str(exc)
