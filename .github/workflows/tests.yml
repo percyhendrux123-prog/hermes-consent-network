@@ -8,9 +8,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-latest]
         python: ["3.11", "3.13"]
         extras: ["", "cryptography pyyaml"]
+        include:  # one Mac job: GitHub's Mac machines queue for a long time
+          - {os: macos-latest, python: "3.13", extras: "cryptography pyyaml"}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
